@@ -149,7 +149,7 @@ const oddOf=(fid,m)=>{const o=(S.odds[fid]||{})[m.id];return o!==undefined&&o!==
 const evOf=(fid,m)=>{const o=oddOf(fid,m);return o?m.p*o-1:null};
 
 async function loadDay(){$('list').innerHTML='<p class="mute">Cargando partidos…</p>';fx=[];AN={};sel=null;$('det').innerHTML='<p class="mute">Elige un partido para analizarlo.</p>';best();
-  try{const j=await get('/api/partidos?fecha='+$('fecha').value);fx=j.partidos;list()}catch(e){$('list').innerHTML=`<div class="warn">${esc(e.message)}</div>`}}
+  try{const j=await get('/api/partidos?fecha='+$('fecha').value);fx=j.partidos;list()}catch(e){$('list').innerHTML=`<div class="warn">No se pudieron cargar los partidos: ${esc(e.message)}<br><a href="/api/diagnostico?fecha=${$('fecha').value}" target="_blank" rel="noopener">Abrir diagnóstico</a> y mandar una captura a Claude.</div>`}}
 function list(){const q=$('q').value.trim().toLowerCase(),F=fx.filter(f=>!q||(f.local+f.visitante+f.liga).toLowerCase().includes(q));
   $('cnt').textContent=`${fx.length} partidos · ${Object.keys(AN).length} analizados`;
   let h='',lg='';for(const f of F){if(f.liga!==lg){lg=f.liga;h+=`<div class="lg">${esc(f.liga)}${f.pais&&f.pais!=='World'?' · '+esc(f.pais):''}</div>`}

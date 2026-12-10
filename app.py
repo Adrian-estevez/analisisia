@@ -23,7 +23,7 @@ LIGAS = [int(x) for x in C("ligas", "").replace(" ", "").split(",") if x.strip()
 PARTIDOS_FORMA = int(C("partidos_recientes", "6"))
 PAUSA = float(C("pausa_entre_consultas", "0.35").replace(",", "."))
 PORT = int(C("puerto", "8765"))
-API = "https://www.sofascore.com/api/v1"
+BASES = ["https://api.sofascore.com/api/v1", "https://www.sofascore.com/api/v1"]
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -31,7 +31,7 @@ try:
 except Exception:
     SESSION = None
 
-STATE = {"demo": DEMO, "motor": "curl_cffi" if SESSION else "urllib", "consultas": 0, "bloqueado": None}
+STATE = {"demo": DEMO, "motor": "curl_cffi" if SESSION else "urllib", "consultas": 0, "bloqueado": None, "base": BASES[0]}
 LOCK = threading.Lock()
 NET_LOCK = threading.Lock()
 _last_call = [0.0]
@@ -59,17 +59,32 @@ def fetch(path, ttl=None, finished=False):
             data = json.load(f)
         if data is None: raise ApiError("404")
         return data
-    if DEMO:
-        data = demo_api(path)
-    else:
-        data = _net(path)
-    with open(fn, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    data = demo_api(path) if DEMO else _net(path)
+    if data is not None or finished:
+        with open(fn, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
     if data is None: raise ApiError("404")
     return data
 
 def _net(path):
-    url = API + path
+    """Prueba primero la base que funcionó la última vez y, si da 403/404, la otra."""
+    order = [STATE["base"]] + [b for b in BASES if b != STATE["base"]]
+    last = None
+    for base in order:
+        try:
+            data = _net_one(base, path)
+        except ApiError as e:
+            last = e
+            if "403" in str(e): continue
+            raise
+        if data is not None:
+            STATE["base"] = base
+            return data
+    if last: raise last
+    return None
+
+def _net_one(base, path):
+    url = base + path
     with NET_LOCK:   # una consulta cada vez y con pausa, para no molestar a Sofascore
         wait = PAUSA - (time.time() - _last_call[0])
         if wait > 0: time.sleep(wait)
@@ -91,6 +106,7 @@ def _net(path):
             finally:
                 _last_call[0] = time.time()
             with LOCK: STATE["consultas"] += 1
+            STATE["ultima"] = f"{code} {url}"
             if code == 200:
                 STATE["bloqueado"] = None
                 return json.loads(body.decode("utf-8"))
@@ -214,10 +230,40 @@ def norm_event(e):
             "visitante": e["awayTeam"]["name"], "visitante_id": e["awayTeam"]["id"],
             "goles": [(e.get("homeScore") or {}).get("current"), (e.get("awayScore") or {}).get("current")]}
 
+def day_events_raw(fecha):
+    """Partidos del día. Sofascore ha usado varias formas de esta dirección: se prueban todas."""
+    base = f"/sport/football/scheduled-events/{fecha}"
+    d = soft(base)
+    if d and d.get("events"):
+        evs = list(d["events"])
+        extra = soft(base + "/inverse")          # partidos del día en otras zonas horarias
+        if extra: evs += extra.get("events", [])
+        return evs
+    evs, page = [], 1
+    while page <= 15:
+        d = soft(f"{base}/page/{page}")
+        if not d: break
+        evs += d.get("events", [])
+        if not d.get("hasNextPage"): break
+        page += 1
+    if evs: return evs
+    # último recurso: partidos de cada competición elegida
+    for ut in LIGAS:
+        for kind in ("next", "last"):
+            seasons = soft(f"/unique-tournament/{ut}/seasons")
+            if not seasons or not seasons.get("seasons"): break
+            sid = seasons["seasons"][0]["id"]
+            d = soft(f"/unique-tournament/{ut}/season/{sid}/events/{kind}/0")
+            if d: evs += d.get("events", [])
+    if not evs:
+        raise ApiError("Sofascore no devolvió partidos para este día. Abre http://localhost:%d/api/diagnostico y mándale una captura a Claude." % PORT)
+    return evs
+
 def day_fixtures(fecha):
-    d = fetch(f"/sport/football/scheduled-events/{fecha}")
-    out = []
-    for e in d.get("events", []):
+    out, seen = [], set()
+    for e in day_events_raw(fecha):
+        if e.get("id") in seen: continue
+        seen.add(e.get("id"))
         try:
             ev = norm_event(e)
         except Exception:
@@ -569,7 +615,8 @@ def demo_api(path):
     rnd = random.Random(path)
     p = path.strip("/").split("/")
     if path.startswith("/sport/football/scheduled-events/"):
-        day = dt.datetime.fromisoformat(p[-1] + "T00:00:00").astimezone()
+        if len(p) != 4: return None   # /inverse y /page/N no existen en la demo
+        day = dt.datetime.fromisoformat(p[3] + "T00:00:00").astimezone()
         evs = []
         for ut in DEMO_T:
             for k in range(0, 8, 2):
@@ -641,6 +688,29 @@ def demo_api(path):
                             {"marketName": "Cards in match", "choiceGroup": "4.5", "choices": ch([("Over", .45), ("Under", .55)])}]}
     return None
 
+def diagnostico(fecha):
+    """Prueba varias direcciones de Sofascore y enseña qué responde cada una."""
+    pruebas = []
+    paths = [f"/sport/football/scheduled-events/{fecha}", f"/sport/football/scheduled-events/{fecha}/page/1",
+             "/sport/football/events/live", "/unique-tournament/8/seasons"]
+    for base in BASES:
+        for p in paths:
+            url = base + p
+            try:
+                if SESSION:
+                    r = SESSION.get(url, headers={"Referer": HEADERS["Referer"]}, timeout=20); code, body = r.status_code, r.content
+                else:
+                    req = urllib.request.Request(url, headers=HEADERS)
+                    try:
+                        with urllib.request.urlopen(req, timeout=20) as r: code, body = r.status, r.read()
+                    except urllib.error.HTTPError as e: code, body = e.code, e.read()
+                txt = body[:160].decode("utf-8", "replace")
+            except Exception as e:
+                code, txt = "error", repr(e)[:160]
+            pruebas.append({"url": url, "codigo": code, "inicio_respuesta": txt})
+            time.sleep(0.4)
+    return {"motor": STATE["motor"], "python": sys.version.split()[0], "fecha": fecha, "pruebas": pruebas}
+
 # ---------------------------------------------------------------- servidor web
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -662,6 +732,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"fecha": fecha, "partidos": day_fixtures(fecha), "estado": STATE})
             if u.path == "/api/analisis":
                 return self.send(200, {"analisis": analyze(int(q["id"])), "estado": STATE})
+            if u.path == "/api/diagnostico":
+                return self.send(200, diagnostico(q.get("fecha") or dt.date.today().isoformat()))
             if u.path == "/api/limpiar_cache":
                 for fn in os.listdir(CACHE_DIR):
                     if fn.endswith(".json"): os.remove(os.path.join(CACHE_DIR, fn))
@@ -673,6 +745,12 @@ class H(BaseHTTPRequestHandler):
             return self.send(500, {"error": f"Error interno: {e!r}", "estado": STATE})
 
 def main():
+    for fn in os.listdir(CACHE_DIR):   # borra errores guardados por versiones anteriores
+        fp = os.path.join(CACHE_DIR, fn)
+        try:
+            if os.path.getsize(fp) <= 4: os.remove(fp)
+        except OSError:
+            pass
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     url = f"http://localhost:{PORT}"
     print("=" * 62)
