@@ -175,6 +175,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
 .ticket h2{font-size:17px;margin:0;padding:14px 14px 4px}
 .ctl{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:8px 14px}
 .ctl label{display:grid;gap:3px;font-size:12px;color:var(--mute)}
+.ctl input{height:34px;border:1px solid var(--line);border-radius:4px;background:var(--sheet);padding:0 8px}
 .ctl select{height:34px;border:1px solid var(--line);border-radius:4px;background:var(--sheet);padding:0 6px}
 .ctl .wide{grid-column:1/-1}
 .btns{display:flex;gap:8px;padding:0 14px 10px}
@@ -205,11 +206,12 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
   <div class="ticket">
     <h2 class="x">Tu combinada</h2>
     <div class="ctl">
-      <label>Selecciones<select id="nLegs"><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option></select></label>
-      <label>Probabilidad mínima<select id="minP"><option value=".4">40 %</option><option value=".5">50 %</option><option value=".6" selected>60 %</option><option value=".7">70 %</option></select></label>
+      <label class="wide">Cuota objetivo<input id="target" type="number" step="0.5" min="1.5" inputmode="decimal" placeholder="Por ejemplo 5 (vacío: sin objetivo)"></label>
+      <label><span id="nLab">Máximo de selecciones</span><select id="nLegs"><option>2</option><option>3</option><option>4</option><option selected>5</option><option>6</option><option>8</option></select></label>
+      <label>Probabilidad mínima<select id="minP"><option value=".4">40 %</option><option value=".5">50 %</option><option value=".55">55 %</option><option value=".6" selected>60 %</option><option value=".7">70 %</option></select></label>
       <label class="wide">Elegir picks<select id="tipo"><option value="valor">Solo los que tienen valor</option><option value="seguro">Los más probables</option></select></label>
     </div>
-    <div class="btns"><button type="button" class="pri" id="bAuto">Generar</button><button type="button" id="bClr">Vaciar</button></div>
+    <div class="btns"><button type="button" class="pri" id="bAuto">Armar combinada</button><button type="button" id="bClr">Vaciar</button></div>
     <div id="legs"></div>
     <div class="tot">
       <div class="mute" style="font-size:12px">Probabilidad de acertar</div>
@@ -311,9 +313,9 @@ function dtab(){const a=AN[sel],el=$('dtab');if(!a||!el)return;
 
 function slip(){const s=S.slip;
   if(!s.length){$('legs').innerHTML='<p class="msg">Sin selecciones. Genera una combinada o añade picks con +.</p>';['cP','cO','cF','cE'].forEach(k=>{$(k).textContent='—';$(k).className=k==='cP'?'x big':''});$('cW').innerHTML='';return}
-  $('legs').innerHTML=s.map((l,i)=>`<div class="leg"><b>${esc(l.name)}</b><span class="sub">${esc(l.match)}, ${pct(l.p)}, justa ${dec(1/l.p)}</span><span class="r"><input type="number" step="0.01" min="1" inputmode="decimal" data-lo="${i}" value="${l.o||''}" placeholder="cuota" aria-label="Cuota de ${esc(l.name)}"><button type="button" data-r="${i}" aria-label="Quitar ${esc(l.name)}">×</button></span></div>`).join('');
-  const P=s.reduce((x,l)=>x*l.p,1),hasO=s.every(l=>l.o>1),O=hasO?s.reduce((x,l)=>x*l.o,1):NaN,EV=P*O-1;
-  $('cP').textContent=pct(P);$('cF').textContent=dec(1/P);$('cO').textContent=hasO?dec(O):'faltan cuotas';$('cE').textContent=hasO?(EV>0?'+':'')+dec(EV)+' €':'—';$('cE').className=hasO?(EV>0?'pos':'ng'):'';
+  $('legs').innerHTML=s.map((l,i)=>`<div class="leg"><b>${esc(l.name)}</b><span class="sub">${esc(l.match)}, ${pct(l.p)}, justa ${dec(1/l.p)}</span><span class="r"><input type="number" step="0.01" min="1" inputmode="decimal" data-lo="${i}" value="${l.o||''}" placeholder="${l.est?'≈'+dec(l.est):'cuota'}" aria-label="Cuota de ${esc(l.name)}"><button type="button" data-r="${i}" aria-label="Quitar ${esc(l.name)}">×</button></span></div>`).join('');
+  const P=s.reduce((x,l)=>x*l.p,1),hasO=s.every(l=>l.o>1),O=hasO?s.reduce((x,l)=>x*l.o,1):NaN,EV=P*O-1,estO=s.every(l=>l.o>1||l.est>1)?s.reduce((x,l)=>x*(l.o||l.est),1):NaN;
+  $('cP').textContent=pct(P);$('cF').textContent=dec(1/P);$('cO').textContent=hasO?dec(O):isFinite(estO)?'≈ '+dec(estO):'faltan cuotas';$('cE').textContent=hasO?(EV>0?'+':'')+dec(EV)+' €':'—';$('cE').className=hasO?(EV>0?'pos':'ng'):'';
   const dup=new Set(s.map(l=>l.fid)).size!==s.length;
   $('cW').innerHTML=(dup?'<p class="msg w">Hay dos selecciones del mismo partido: están relacionadas y la probabilidad real es distinta.</p>':'')+(hasO?(EV>=0?'<p class="msg g">Con estas cuotas, la combinada tiene valor según el modelo.</p>':'<p class="msg w">Con estas cuotas, la combinada pierde dinero a la larga según el modelo.</p>'):'')}
 
@@ -324,7 +326,28 @@ async function analyzeAll(){const b=$('todos');if(b.dataset.run){stop=true;retur
   for(const f of todo){if(stop)break;try{AN[f.id]=(await get('/api/analisis?id='+f.id)).analisis}catch(e){if(/bloquea|403|conexión/.test(e.message))break}
     n++;b.textContent=`Parar (${n} de ${todo.length})`;list();best();if(!sel){sel=f.id;detail()}}
   delete b.dataset.run;b.textContent='Analizar todos'}
-function autoCombo(){const n=+$('nLegs').value,tp=$('tipo').value,mp=+$('minP').value,now=Date.now();
+const EST=0.94;  // sin cuota de la casa: se estima la cuota justa menos un margen típico del 6 %
+function legOdd(a,m){const o=oddOf(a.id,m);return o?{o,real:true}:{o:+(1/m.p*EST).toFixed(2),real:false}}
+function targetCombo(T,maxN,mp,tp){
+  const now=Date.now(),lo=T*0.88,hi=T*1.12;
+  // candidatos por partido: picks con probabilidad mínima y cuota útil
+  const groups=Object.values(AN).filter(a=>new Date(a.inicio)>now).map(a=>a.mercados.filter(m=>m.pick&&m.p>=mp).map(m=>{const lo_=legOdd(a,m);return{a,m,...lo_,ev:lo_.real?m.p*lo_.o-1:null}})
+     .filter(c=>c.o>=1.12&&c.o<=T*1.05&&(tp!=='valor'||(c.ev!=null&&c.ev>0))).sort((x,y)=>(y.ev??-1)-(x.ev??-1)||y.m.p-x.m.p).slice(0,10)).filter(g=>g.length);
+  if(!groups.length)return null;
+  let beam=[{legs:[],O:1,P:1}],best=null;
+  const score=s=>{const d=Math.abs(Math.log(s.O/T));return (s.O>=lo&&s.O<=hi?0:1)*10+d*3-Math.log(s.P)};
+  for(const g of groups){const next=[...beam];
+    for(const s of beam){if(s.legs.length>=maxN||s.O>=hi)continue;for(const c of g){const n={legs:[...s.legs,c],O:s.O*c.o,P:s.P*c.m.p};if(n.O<=hi*1.02)next.push(n)}}
+    next.sort((x,y)=>(y.P*Math.min(y.O,T))-(x.P*Math.min(x.O,T)));beam=next.slice(0,500);
+    for(const s of beam)if(s.legs.length&&(!best||score(s)<score(best)))best=s}
+  return best}
+function autoCombo(){const T=parseFloat(String($('target').value).replace(',','.'));
+  if(T>1){const n=+$('nLegs').value,mp=+$('minP').value,tp=$('tipo').value,b=targetCombo(T,n,mp,tp);
+    if(!b){$('cW').innerHTML=`<p class="msg w">No hay picks suficientes para llegar a cuota ${dec(T)}. Analiza más partidos, baja la probabilidad mínima o elige “Los más probables”.</p>`;return}
+    S.slip=b.legs.map(c=>({fid:c.a.id,match:c.a.local+' – '+c.a.visitante,name:c.m.nombre,p:c.m.p,o:c.real?c.o:0,est:c.real?0:c.o}));save();slip();
+    const est=b.legs.some(c=>!c.real),off=Math.abs(b.O/T-1)>0.12;
+    $('cW').insertAdjacentHTML('afterbegin',`<p class="msg${off?' w':''}">${off?`Lo más cerca de cuota ${dec(T)} que se puede armar con estos partidos: ${dec(b.O)}.`:`Combinada de cuota ${dec(b.O)} con ${b.legs.length} selecciones, la más probable que he encontrado para cuota ${dec(T)}.`}${est?' Algunas cuotas son estimadas (no hay cuota de la casa): compruébalas en tu casa y escríbelas.':''}</p>`);return}
+const n=+$('nLegs').value,tp=$('tipo').value,mp=+$('minP').value,now=Date.now();
   const c=Object.values(AN).filter(a=>new Date(a.inicio)>now).map(a=>{const x=picksOf(a,tp).find(x=>x.m.p>=mp);return x&&{a,...x}}).filter(Boolean).sort((x,y)=>tp==='valor'?y.ev-x.ev:y.m.p-x.m.p).slice(0,n);
   if(!c.length){$('cW').innerHTML='<p class="msg w">Ningún pick cumple esas condiciones. Analiza más partidos o baja la probabilidad mínima.</p>';return}
   S.slip=c.map(x=>({fid:x.a.id,match:x.a.local+' – '+x.a.visitante,name:x.m.nombre,p:x.m.p,o:oddOf(x.a.id,x.m)||0}));save();slip();
@@ -345,7 +368,8 @@ $('q').addEventListener('input',list);
 $('fecha').value=today();$('fecha').addEventListener('change',loadDay);
 const shift=n=>{const d=new Date($('fecha').value+'T12:00');d.setDate(d.getDate()+n);$('fecha').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');loadDay()};
 $('prev').onclick=()=>shift(-1);$('next').onclick=()=>shift(1);
-$('todos').onclick=analyzeAll;$('bAuto').onclick=autoCombo;$('bClr').onclick=()=>{S.slip=[];save();slip()};
+$('todos').onclick=analyzeAll;$('bAuto').onclick=autoCombo;
+const nLab=()=>{$('nLab').textContent=parseFloat($('target').value)>1?'Máximo de selecciones':'Número de selecciones'};$('target').addEventListener('input',nLab);nLab();$('bClr').onclick=()=>{S.slip=[];save();slip()};
 get('/api/estado').then(estado).catch(()=>$('estado').innerHTML='<span class="warnline">No se puede conectar con el programa. ¿Está abierta la ventana negra?</span>');
 loadDay();slip();
 }
