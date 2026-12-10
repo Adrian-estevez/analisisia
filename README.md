@@ -6,9 +6,12 @@ Analizador local de partidos de fútbol con datos **gratuitos de Sofascore**: pr
 - Modelo: Poisson con corrección Dixon-Coles a partir de la clasificación en casa y fuera y del xG reciente, mezclado con las cuotas sin margen. Córners, tarjetas, faltas y tiros a puerta con binomial negativa sobre los últimos partidos.
 - Solo necesita Python 3.9+ (y `curl_cffi`, que el `.bat` instala solo, para evitar bloqueos 403).
 
-## Uso en Windows
-1. Instala Python desde python.org marcando **Add python.exe to PATH**.
-2. Doble clic en `Abrir Picks Futbol.bat`. Se abre en http://localhost:8765
+## Instalación en Windows (un clic)
+1. Descarga `Instalar Picks Futbol.bat` e `instalar.ps1` (o todo el repositorio con **Code → Download ZIP**).
+2. Doble clic en **`Instalar Picks Futbol.bat`**. Instala Python si falta, el complemento `curl_cffi`, descarga la última versión de la app en `C:\Users\<tú>\PicksFutbol` y crea el icono **Picks Futbol** en el escritorio.
+3. Abre la app con ese icono. Se abre en http://localhost:8765
+
+Para actualizar la app más adelante, vuelve a ejecutar el instalador: conserva tu `config.ini`.
 
 Más detalles en `LEEME.txt`.
 

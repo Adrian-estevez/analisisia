@@ -1,13 +1,18 @@
 PICKS FÚTBOL · cómo ponerlo en marcha en Windows (gratis, sin claves)
 =====================================================================
 
-1. INSTALA PYTHON (solo la primera vez)
-   - Entra en https://www.python.org/downloads/ y descarga la última versión.
-   - Al instalar, MARCA la casilla "Add python.exe to PATH". Luego pulsa "Install Now".
+1. INSTALACIÓN AUTOMÁTICA (recomendado)
+   - Haz doble clic en "Instalar Picks Futbol.bat".
+   - Instala Python si no lo tienes, el complemento curl_cffi, descarga la última versión
+     de la app en C:\Users\<tu usuario>\PicksFutbol y pone el icono "Picks Futbol" en el escritorio.
+   - Para actualizar la app más adelante, vuelve a ejecutarlo: conserva tu config.ini.
+
+   Instalación a mano (si la automática falla):
+   - Entra en https://www.python.org/downloads/, descarga la última versión y al instalar
+     MARCA la casilla "Add python.exe to PATH".
 
 2. ÁBRELO
-   - Descomprime esta carpeta donde quieras (por ejemplo en Documentos).
-   - Haz doble clic en "Abrir Picks Futbol.bat".
+   - Doble clic en el icono "Picks Futbol" del escritorio (o en "Abrir Picks Futbol.bat").
    - La primera vez instala solo un complemento (curl_cffi) que evita que Sofascore bloquee la app.
    - Se abre una ventana negra (déjala abierta) y el navegador con la app.
    - Si Windows avisa de "Windows protegió su PC", pulsa "Más información" y "Ejecutar de todas formas".
