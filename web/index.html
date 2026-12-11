@@ -68,7 +68,7 @@ button{cursor:pointer}
 <body>
 
 <header class="top">
-  <div class="brand"><b class="x">Picks Fútbol</b><span>Análisis con datos de Sofascore</span></div>
+  <div class="brand"><b class="x">Picks Fútbol</b><span>Partidos de football-data.org, cuotas de The Odds API</span></div>
   <div class="date">
     <button type="button" id="prev" aria-label="Día anterior">‹</button>
     <input type="date" id="fecha" aria-label="Fecha">
@@ -155,7 +155,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
 .welcome p{margin:0 0 10px;color:var(--mute);font-size:16px}
 </style>
 <section class="analysis" id="det" aria-live="polite">
-  <div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula goles esperados, probabilidades de todos los mercados y los datos de cada jugador. Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>
+  <div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas para encontrar la que mejor paga.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>
 </section>
 
 <style>
@@ -199,7 +199,6 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
   <div class="seg" role="tablist">
     <button type="button" role="tab" data-bt="valor" aria-selected="true">Con valor</button>
     <button type="button" role="tab" data-bt="seguro" aria-selected="false">Más seguros</button>
-    <button type="button" role="tab" data-bt="jug" aria-selected="false">Jugadores</button>
   </div>
   <div class="best" id="best"></div>
 
@@ -222,7 +221,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
     </div>
     <div id="cW"></div>
   </div>
-  <p class="foot">Valor = probabilidad × cuota − 1. Solo merece la pena cuando es claramente positivo. Cada selección añadida multiplica también el margen de la casa. Ningún modelo garantiza ganancias: apuesta solo lo que puedas perder.</p>
+  <p class="foot">Valor = probabilidad × cuota − 1. Solo merece la pena cuando es claramente positivo. “Mejor cuota” es la más alta entre las casas que compara la app: comprueba que tu casa la ofrece. Cada selección añadida multiplica también el margen de la casa. Ningún modelo garantiza ganancias: apuesta solo lo que puedas perder.</p>
 </aside>
 </main>
 
@@ -242,8 +241,10 @@ let fx=[],AN={},sel=null,tabB='valor',tabD='picks',grp='Todos',side='todos',sort
 
 const get=async u=>{const r=await fetch(u);const j=await r.json();if(j.estado)estado(j.estado);if(!r.ok)throw new Error(j.error||r.status);return j};
 function estado(s){DEMO=!!s.demo;const t=[];
-  if(s.demo)t.push('<b>Modo demostración</b><span>Datos inventados. Cambia modo = sofascore en config.ini y reinicia.</span>');
-  else{t.push(`<span>${s.consultas} consultas a Sofascore en esta sesión</span>`);if(s.motor!=='curl_cffi')t.push('<span class="warnline">Falta curl_cffi: Sofascore puede bloquear la app</span>');if(s.bloqueado)t.push('<span class="warnline">'+esc(s.bloqueado)+'</span>')}
+  if(s.demo)t.push('<b>Modo demostración</b><span>Datos inventados. Pon tus claves gratuitas en config.ini y reinicia.</span>');
+  else{t.push(s.fd?'<span>Partidos y clasificaciones: football-data.org</span>':'<span class="warnline">Sin clave de football-data.org: solo competiciones con cuotas</span>');
+    t.push(s.odds?`<span>Cuotas: The Odds API${s.creditos!=null?`, quedan <b>${s.creditos}</b> créditos este mes`:''}</span>`:'<span class="warnline">Sin clave de The Odds API: no hay cuotas</span>')}
+  if(s.aviso)t.push('<span class="warnline">'+esc(s.aviso)+'</span>');
   $('estado').innerHTML=t.join('')}
 const oddOf=(fid,m)=>{const o=(S.odds[fid]||{})[m.id];return o!==undefined&&o!==''?+o:m.cuota};
 const evOf=(fid,m)=>{const o=oddOf(fid,m);return o?m.p*o-1:null};
@@ -252,7 +253,7 @@ const evTxt=ev=>ev==null?'':(ev>0?`<span class="val">+${pct(ev)}</span>`:`<span 
 async function loadDay(){$('list').innerHTML='<p class="empty">Cargando partidos…</p>';fx=[];AN={};sel=null;welcome();best();
   try{const j=await get('/api/partidos?fecha='+$('fecha').value);fx=j.partidos;list()}
   catch(e){$('list').innerHTML=`<div class="alert">No se pudieron cargar los partidos. ${esc(e.message)}<br><a href="/api/diagnostico?fecha=${$('fecha').value}" target="_blank" rel="noopener">Abrir diagnóstico</a> y mandar una captura a Claude.</div>`}}
-function welcome(){$('det').innerHTML=`<div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula goles esperados, probabilidades de todos los mercados y los datos de cada jugador.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>`}
+function welcome(){$('det').innerHTML=`<div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas para encontrar la que mejor paga.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>`}
 function list(){const q=$('q').value.trim().toLowerCase(),F=fx.filter(f=>!q||(f.local+f.visitante+f.liga).toLowerCase().includes(q));
   $('cnt').textContent=fx.length?`${Object.keys(AN).length} de ${fx.length} analizados`:'';
   let h='',lg='';for(const f of F){if(f.liga!==lg){lg=f.liga;h+=`<div class="lg">${esc(f.liga)}<span>${f.pais&&!/world|europe/i.test(f.pais)?esc(f.pais):''}</span></div>`}
@@ -264,7 +265,7 @@ function list(){const q=$('q').value.trim().toLowerCase(),F=fx.filter(f=>!q||(f.
       ${a?`<span class="pr" title="${pct(a.final_1x2[0])} · ${pct(a.final_1x2[1])} · ${pct(a.final_1x2[2])}"><i style="width:${a.final_1x2[0]*100}%;background:var(--solid)"></i><i style="width:${a.final_1x2[1]*100}%;background:var(--line)"></i><i style="width:${a.final_1x2[2]*100}%;background:var(--away)"></i></span>`:''}</button>`}
   $('list').innerHTML=h||`<p class="empty">${fx.length?'Ningún partido coincide con la búsqueda.':'No hay partidos de tus competiciones este día. Prueba otro día con las flechas.'}</p>`}
 
-async function open(id){sel=id;list();if(!AN[id]){$('det').innerHTML='<div class="welcome"><h1 class="x">Analizando…</h1><p>La primera vez tarda unos 15–20 segundos: se leen los últimos partidos de cada equipo. Después queda guardado.</p></div>';
+async function open(id){sel=id;list();if(!AN[id]){$('det').innerHTML='<div class="welcome"><h1 class="x">Analizando…</h1><p>Calculando probabilidades y comparando cuotas.</p></div>';
   try{AN[id]=(await get('/api/analisis?id='+id)).analisis}catch(e){$('det').innerHTML=`<div class="alert" style="margin:0">No se pudo analizar el partido. ${esc(e.message)}</div>`;return}}
   list();detail();best()}
 
@@ -275,26 +276,27 @@ function picksOf(a,kind){const ms=a.mercados.filter(m=>m.pick);
 function best(){const all=[];for(const a of Object.values(AN))for(const x of picksOf(a,tabB).slice(0,tabB==='valor'?3:2))all.push({a,...x});
   all.sort((x,y)=>tabB==='valor'?y.ev-x.ev:y.m.p-x.m.p);const top=all.slice(0,12);
   $('bestn').textContent=top.length?`${top.length} picks`:'';
-  $('best').innerHTML=top.length?top.map(x=>`<button type="button" class="pk" data-go="${x.a.id}"><span class="x pp">${pc0(x.m.p)}</span><span><span class="mm">${esc(x.m.nombre)}</span><span class="ss">${esc(x.a.local)} – ${esc(x.a.visitante)}, ${fT.format(new Date(x.a.inicio))}</span></span><span class="ev">${x.ev!=null?evTxt(x.ev):`<span class="mute">justa ${dec(x.m.justa)}</span>`}${oddOf(x.a.id,x.m)?`<span class="sub">cuota ${dec(oddOf(x.a.id,x.m))}</span>`:''}</span></button>`).join('')
+  $('best').innerHTML=top.length?top.map(x=>`<button type="button" class="pk" data-go="${x.a.id}"><span class="x pp">${pc0(x.m.p)}</span><span><span class="mm">${esc(x.m.nombre)}</span><span class="ss">${esc(x.a.local)} – ${esc(x.a.visitante)}, ${fT.format(new Date(x.a.inicio))}</span></span><span class="ev">${x.ev!=null?evTxt(x.ev):`<span class="mute">justa ${dec(x.m.justa)}</span>`}${oddOf(x.a.id,x.m)?`<span class="sub">${dec(oddOf(x.a.id,x.m))}${x.m.casa&&oddOf(x.a.id,x.m)===x.m.cuota?' en '+esc(x.m.casa):''}</span>`:''}</span></button>`).join('')
    :`<p class="empty">${Object.keys(AN).length?(tabB==='valor'?'Ningún pick con valor en los partidos analizados, o aún no hay cuotas.':'No hay picks en este rango.'):'Analiza partidos y aquí aparecerán los mejores picks, ordenados.'}</p>`}
 
 function detail(){const a=AN[sel];if(!a)return;const t=a.tabla||{},tb=x=>x?`${x.puesto}º con ${x.puntos} puntos (${esc(x.forma)})`:'';
   const bar=(p,lab,big)=>p?`<span class="lab${big?' f':''}">${lab}</span><div class="bar${big?' big':''}"><div class="h" style="width:${p[0]*100}%">${p[0]>.12?pct(p[0]):''}</div><div class="d" style="width:${p[1]*100}%">${p[1]>.12?pct(p[1]):''}</div><div class="a" style="width:${p[2]*100}%">${p[2]>.12?pct(p[2]):''}</div></div>`:'';
-  const tabs=[['picks','Picks'],['mercados','Mercados'],['jugadores','Jugadores'],['stats','Estadísticas'],['marcadores','Marcadores']];
-  $('det').innerHTML=`<div class="meta"><span>${esc(a.liga)}</span>${a.ronda?`<span>${esc(a.ronda)}</span>`:''}<span>${fL.format(new Date(a.inicio))}, ${fT.format(new Date(a.inicio))}</span>${a.margen_casa!=null?`<span>Margen de la casa ${pct(a.margen_casa)}</span>`:''}</div>
+  const tabs=[['picks','Picks'],['mercados','Mercados'],...(a.jugadores.length?[['jugadores','Jugadores']]:[]),...(a.estadisticas&&a.estadisticas.corners?[['stats','Estadísticas']]:[]),['marcadores','Marcadores']];
+  if(!tabs.some(x=>x[0]===tabD))tabD='picks';
+  $('det').innerHTML=`<div class="meta"><span>${esc(a.liga)}</span>${a.ronda?`<span>${esc(a.ronda)}</span>`:''}<span>${fL.format(new Date(a.inicio))}, ${fT.format(new Date(a.inicio))}</span>${a.casas?`<span>Cuotas de ${a.casas} casas, consenso: ${esc(a.consenso)}</span>`:''}${a.margen_casa!=null?`<span>Margen típico ${pct(a.margen_casa)}</span>`:''}</div>
   <div class="board"><div class="x team">${esc(a.local)}<small>${tb(t.local)}</small></div>
   <div><div class="x xg">${dec(a.goles_esperados.local)}<i>a</i>${dec(a.goles_esperados.visitante)}</div><div class="xgl">goles esperados</div></div>
   <div class="x team r">${esc(a.visitante)}<small>${tb(t.visitante)}</small></div></div>
-  <div class="tug">${bar(a.final_1x2,'Probabilidad',true)}${bar(a.modelo_1x2,'Modelo')}${bar(a.mercado_1x2,'Casa, sin margen')}</div>
+  <div class="tug">${bar(a.final_1x2,'Probabilidad',true)}${bar(a.modelo_1x2,'Modelo')}${bar(a.mercado_1x2,'Casas, sin margen')}</div>
   ${a.notas.length?`<div class="notes">${a.notas.map(n=>`<p>${esc(n)}</p>`).join('')}</div>`:''}
   <div class="tabs" role="tablist">${tabs.map(([k,l])=>`<button type="button" class="tab" role="tab" data-td="${k}" aria-selected="${k===tabD}">${l}</button>`).join('')}</div>
   <div id="dtab"></div>`;dtab()}
-function row(a,m){const o=oddOf(a.id,m),ev=o?m.p*o-1:null;return `<tr class="${ev>0.03?'v':''}"><td>${esc(m.nombre)}</td><td class="p">${pct(m.p)}</td><td>${dec(m.justa)}</td><td><input class="odd" data-k="${esc(m.id)}" type="number" step="0.01" min="1" inputmode="decimal" value="${o||''}" placeholder="—" aria-label="Cuota ${esc(m.nombre)}"></td><td>${evTxt(ev)}</td><td><button type="button" class="add" data-a="${esc(m.id)}" aria-label="Añadir ${esc(m.nombre)} a la combinada">+</button></td></tr>`}
-const thead='<thead><tr><th>Mercado</th><th>Prob.</th><th>Justa</th><th>Cuota</th><th>Valor</th><th></th></tr></thead>';
+function row(a,m){const o=oddOf(a.id,m),ev=o?m.p*o-1:null;return `<tr class="${ev>0.03?'v':''}"><td>${esc(m.nombre)}</td><td class="p">${pct(m.p)}</td><td>${dec(m.justa)}</td><td><input class="odd" data-k="${esc(m.id)}" type="number" step="0.01" min="1" inputmode="decimal" value="${o||''}" placeholder="—" aria-label="Cuota ${esc(m.nombre)}">${m.casa&&o===m.cuota?`<span class="sub">${esc(m.casa)}</span>`:''}</td><td>${evTxt(ev)}</td><td><button type="button" class="add" data-a="${esc(m.id)}" aria-label="Añadir ${esc(m.nombre)} a la combinada">+</button></td></tr>`}
+const thead='<thead><tr><th>Mercado</th><th>Prob.</th><th>Justa</th><th>Mejor cuota</th><th>Valor</th><th></th></tr></thead>';
 function dtab(){const a=AN[sel],el=$('dtab');if(!a||!el)return;
   if(tabD==='picks'){const v=picksOf(a,'valor').slice(0,8),s=picksOf(a,'seguro').slice(0,8),j=picksOf(a,'jug').slice(0,8);
     const blk=(t,arr,e)=>`<h3>${t}</h3>${arr.length?`<div class="scroll"><table>${thead}<tbody>${arr.map(x=>row(a,x.m)).join('')}</tbody></table></div>`:`<p class="mute">${e}</p>`}`;
-    el.innerHTML=blk('Con valor',v,a.con_cuotas?'Ningún mercado paga más de lo que debería con estas cuotas.':'Sofascore no tiene cuotas para este partido. Escríbelas en la pestaña Mercados.')+blk('Más probables',s,'—')+blk('De jugador',j,'Sin datos de jugadores.')}
+    el.innerHTML=blk('Con valor',v,a.con_cuotas?'Ninguna casa paga más de lo que debería en este partido.':'No hay cuotas de las casas para este partido. Escribe las de tu casa en la pestaña Mercados.')+blk('Más probables',s,'—')}
   else if(tabD==='mercados'){const gs=['Todos',...new Set(a.mercados.map(m=>m.grupo))];
     el.innerHTML=`<div class="chips">${gs.map(g=>`<button type="button" class="chip" data-g="${esc(g)}" aria-pressed="${g===grp}">${esc(g)}</button>`).join('')}</div><div class="scroll"><table>${thead}<tbody>${a.mercados.filter(m=>grp==='Todos'||m.grupo===grp).map(m=>row(a,m)).join('')}</tbody></table></div>`}
   else if(tabD==='jugadores'){const cols=[['gol','Marca'],['tiro_puerta_1','1+ a puerta'],['tiro_puerta_2','2+ a puerta'],['tiro_2','2+ tiros'],['falta_hecha_1','1+ falta'],['falta_hecha_2','2+ faltas'],['falta_recibida_2','2+ recibidas'],['amarilla','Amarilla']];
@@ -321,9 +323,9 @@ function slip(){const s=S.slip;
 
 async function analyzeAll(){const b=$('todos');if(b.dataset.run){stop=true;return}
   const todo=fx.filter(f=>f.estado==='notstarted'&&!AN[f.id]);if(!todo.length)return;
-  if(!DEMO&&todo.length>8&&!confirmed){if($('cf'))return;$('list').insertAdjacentHTML('afterbegin',`<div class="alert" id="cf">Vas a analizar ${todo.length} partidos. La primera vez tarda unos ${Math.ceil(todo.length*18/60)} minutos.<div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="go" id="cfy">Analizar</button><button type="button" class="chip" id="cfn">Cancelar</button></div></div>`);return}
+  if(!DEMO&&todo.length>40&&!confirmed){if($('cf'))return;$('list').insertAdjacentHTML('afterbegin',`<div class="alert" id="cf">Vas a analizar ${todo.length} partidos. Puede tardar un par de minutos.<div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="go" id="cfy">Analizar</button><button type="button" class="chip" id="cfn">Cancelar</button></div></div>`);return}
   b.dataset.run=1;b.textContent='Parar';stop=false;let n=0;
-  for(const f of todo){if(stop)break;try{AN[f.id]=(await get('/api/analisis?id='+f.id)).analisis}catch(e){if(/bloquea|403|conexión/.test(e.message))break}
+  for(const f of todo){if(stop)break;try{AN[f.id]=(await get('/api/analisis?id='+f.id)).analisis}catch(e){if(/clave|créditos|conexión|demasiadas/.test(e.message))break}
     n++;b.textContent=`Parar (${n} de ${todo.length})`;list();best();if(!sel){sel=f.id;detail()}}
   delete b.dataset.run;b.textContent='Analizar todos'}
 const EST=0.94;  // sin cuota de la casa: se estima la cuota justa menos un margen típico del 6 %
@@ -356,7 +358,7 @@ const n=+$('nLegs').value,tp=$('tipo').value,mp=+$('minP').value,now=Date.now();
 document.addEventListener('click',e=>{const t=e.target.closest('button,th.s');if(!t)return;const d=t.dataset;
   if(t.id==='cfy'){$('cf').remove();confirmed=true;analyzeAll();return}
   if(t.id==='cfn'){$('cf').remove();return}
-  if(d.go)open(+d.go);
+  if(d.go)open(d.go);
   else if(d.bt){tabB=d.bt;document.querySelectorAll('[data-bt]').forEach(x=>x.setAttribute('aria-selected',x===t));best()}
   else if(d.td){tabD=d.td;document.querySelectorAll('[data-td]').forEach(x=>x.setAttribute('aria-selected',x===t));dtab()}
   else if(d.g){grp=d.g;dtab()}else if(d.sd){side=d.sd;dtab()}else if(d.sk){sortK=d.sk;dtab()}

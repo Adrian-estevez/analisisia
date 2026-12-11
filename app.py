@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Picks Fútbol: analizador local de partidos con datos gratuitos de Sofascore.
-Python 3.9+. Usa curl_cffi si está instalado (evita bloqueos 403); si no, la librería estándar.
-Se abre en http://localhost:8765
+Picks Fútbol: analizador local de partidos con fuentes gratuitas y oficiales.
+  · football-data.org  -> partidos, resultados y clasificaciones (clave gratis)
+  · The Odds API       -> cuotas de muchas casas a la vez (clave gratis, 500 créditos al mes)
+Solo usa la librería estándar de Python 3.9+. Se abre en http://localhost:8765
 """
-import configparser, datetime as dt, hashlib, json, math, os, random, sys, threading, time
+import configparser, datetime as dt, difflib, hashlib, json, math, os, random, sys, threading, time, unicodedata, zlib
 import urllib.parse, urllib.request, urllib.error, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -17,120 +18,136 @@ cfg = configparser.ConfigParser()
 cfg.read(os.path.join(BASE, "config.ini"), encoding="utf-8-sig")
 def C(key, default=""):
     return cfg.get("app", key, fallback=default).strip()
-DEMO = C("modo", "sofascore").lower() == "demo"
+FD_KEY = C("clave_football_data")
+ODDS_KEY = C("clave_odds_api")
+DEMO = C("modo", "real").lower() == "demo" or (not FD_KEY and not ODDS_KEY)
 PESO_MERCADO = float(C("peso_mercado", "0.5").replace(",", "."))
-LIGAS = [int(x) for x in C("ligas", "").replace(" ", "").split(",") if x.strip().isdigit()]
-PARTIDOS_FORMA = int(C("partidos_recientes", "6"))
-PAUSA = float(C("pausa_entre_consultas", "0.35").replace(",", "."))
+REGION = C("region_casas", "eu") or "eu"
+CUOTAS_GOLES = C("cuotas_goles", "no").lower() in ("si", "sí", "yes", "1", "true")
+HORAS_CUOTAS = float(C("horas_cache_cuotas", "12").replace(",", "."))
 PORT = int(C("puerto", "8765"))
-BASES = ["https://www.sofascore.com/api/v1", "https://api.sofascore.com/api/v1"]
 
-try:
-    from curl_cffi import requests as cffi_requests
-    SESSION = cffi_requests.Session(impersonate="chrome")
-except Exception:
-    SESSION = None
+# código, nombre, código football-data (o None), clave The Odds API (o None)
+LEAGUES = [("CL", "Champions League", "CL", "soccer_uefa_champs_league"),
+           ("EL", "Europa League", None, "soccer_uefa_europa_league"),
+           ("ECL", "Conference League", None, "soccer_uefa_europa_conference_league"),
+           ("PD", "LaLiga", "PD", "soccer_spain_la_liga"),
+           ("SD", "LaLiga Hypermotion", None, "soccer_spain_segunda_division"),
+           ("CDR", "Copa del Rey", None, "soccer_spain_copa_del_rey"),
+           ("PL", "Premier League", "PL", "soccer_epl"),
+           ("ELC", "Championship", "ELC", "soccer_efl_champ"),
+           ("FAC", "FA Cup", None, "soccer_fa_cup"),
+           ("SA", "Serie A", "SA", "soccer_italy_serie_a"),
+           ("CI", "Coppa Italia", None, "soccer_italy_coppa_italia"),
+           ("BL1", "Bundesliga", "BL1", "soccer_germany_bundesliga"),
+           ("DFB", "DFB-Pokal", None, "soccer_germany_dfb_pokal"),
+           ("FL1", "Ligue 1", "FL1", "soccer_france_ligue_one"),
+           ("PPL", "Primeira Liga", "PPL", "soccer_portugal_primeira_liga"),
+           ("DED", "Eredivisie", "DED", "soccer_netherlands_eredivisie"),
+           ("BSA", "Brasileirão", "BSA", "soccer_brazil_campeonato")]
+LG = {l[0]: l for l in LEAGUES}
+_lig = [x.strip().upper() for x in C("ligas", "CL, EL, ECL, PD, PL, SA, BL1, FL1, SD, CDR, PPL, DED").split(",") if x.strip()]
+LIGAS = [x for x in _lig if x in LG] or [l[0] for l in LEAGUES]
+FD_BY_CODE = {l[2]: l[0] for l in LEAGUES if l[2]}
 
-STATE = {"demo": DEMO, "motor": "curl_cffi" if SESSION else "urllib", "consultas": 0, "bloqueado": None, "base": BASES[0]}
+STATE = {"demo": DEMO, "fd": bool(FD_KEY), "odds": bool(ODDS_KEY), "creditos": None, "consultas": 0, "aviso": None}
 LOCK = threading.Lock()
-NET_LOCK = threading.Lock()
-_last_call = [0.0]
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-           "Accept": "application/json, text/plain, */*", "Accept-Language": "es-ES,es;q=0.9",
-           "Referer": "https://www.sofascore.com/", "Origin": "https://www.sofascore.com"}
-
-def ttl_for(path):
-    if path.startswith("/sport/football/scheduled-events"): return 1800
-    if "/standings/" in path: return 6 * 3600
-    if path.endswith("/odds/1/all"): return 1200
-    if "/events/last/" in path: return 6 * 3600
-    if path.endswith("/seasons"): return 24 * 3600
-    if "/events/next/" in path: return 3 * 3600
-    if path.endswith("/lineups"): return 600       # se rehace si el partido aún no ha empezado
-    return 3600
+FD_LOCK = threading.Lock()
+_fd_calls = []          # football-data gratis: máximo 10 consultas por minuto
+FIXTURES = {}           # id -> partido (se rellena al listar un día)
 
 class ApiError(Exception):
     pass
 
-def fetch(path, ttl=None, finished=False):
-    """GET a la API de Sofascore con caché en disco. finished=True: dato de un partido terminado (no caduca)."""
-    fn = os.path.join(CACHE_DIR, hashlib.sha1(path.encode()).hexdigest() + ".json")
-    ttl = 10 ** 9 if finished else (ttl or ttl_for(path))
+def _get_json(url, headers):
+    req = urllib.request.Request(url, headers={"User-Agent": "PicksFutbol/1.0", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return r.status, json.loads(r.read().decode("utf-8")), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        try: body = json.loads(e.read().decode("utf-8"))
+        except Exception: body = None
+        return e.code, body, dict(e.headers or {})
+    except urllib.error.URLError:
+        raise ApiError("No hay conexión a internet.")
+
+def cached(key, ttl, loader):
+    fn = os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".json")
     if os.path.exists(fn) and time.time() - os.path.getmtime(fn) < ttl:
         with open(fn, encoding="utf-8") as f:
-            data = json.load(f)
-        if data is None: raise ApiError("404")
-        return data
-    data = demo_api(path) if DEMO else _net(path)
-    if data is not None or finished:
-        with open(fn, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    if data is None: raise ApiError("404")
+            return json.load(f)
+    data = loader()
+    with open(fn, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
     return data
 
-def _net(path):
-    """Prueba primero la base que funcionó la última vez y, si da 403/404, la otra."""
-    order = [STATE["base"]] + [b for b in BASES if b != STATE["base"]]
-    bloqueos, no_existe = 0, False
-    for base in order:
-        try:
-            data = _net_one(base, path)
-        except ApiError as e:
-            if "403" in str(e):
-                bloqueos += 1; continue
-            raise
-        if data is not None:
-            STATE["base"] = base; STATE["bloqueado"] = None
-            return data
-        no_existe = True
-        break            # 404 en una base que responde: el dato no existe, no hace falta probar la otra
-    if no_existe: return None
-    STATE["bloqueado"] = ("Sofascore está bloqueando las consultas (403). " +
-        ("Espera unos minutos y vuelve a intentarlo." if SESSION else
-         "Instala curl_cffi: cierra la app y vuelve a abrir el .bat (lo instala solo), o ejecuta 'py -m pip install curl_cffi'."))
-    raise ApiError(STATE["bloqueado"])
+def fd(path, ttl):
+    """football-data.org v4 con caché y respetando 10 consultas por minuto."""
+    def load():
+        if DEMO: return demo_fd(path)
+        if not FD_KEY: raise ApiError("Falta la clave de football-data.org en config.ini.")
+        with FD_LOCK:
+            now = time.time()
+            while len(_fd_calls) >= 9 and now - _fd_calls[0] < 61:
+                time.sleep(61 - (now - _fd_calls[0])); now = time.time()
+                while _fd_calls and now - _fd_calls[0] >= 61: _fd_calls.pop(0)
+            _fd_calls.append(time.time())
+            code, body, _ = _get_json("https://api.football-data.org/v4" + path, {"X-Auth-Token": FD_KEY})
+        with LOCK: STATE["consultas"] += 1
+        if code == 200: return body
+        msg = (body or {}).get("message", "")
+        if code in (400, 401, 403) and "token" in msg.lower(): raise ApiError("La clave de football-data.org no es válida. Revísala en config.ini.")
+        if code == 403: raise ApiError("Esta competición no está en el plan gratis de football-data.org.")
+        if code == 429: raise ApiError("football-data.org: demasiadas consultas seguidas. Espera un minuto.")
+        if code == 404: return None
+        raise ApiError(f"football-data.org respondió {code}: {msg}")
+    return cached("fd" + path, ttl, load)
 
-def _net_one(base, path):
-    url = base + path
-    with NET_LOCK:   # una consulta cada vez y con pausa, para no molestar a Sofascore
-        wait = PAUSA - (time.time() - _last_call[0])
-        if wait > 0: time.sleep(wait)
-        for intento in range(3):
-            try:
-                if SESSION:
-                    r = SESSION.get(url, headers={"Referer": HEADERS["Referer"]}, timeout=25)
-                    code, body = r.status_code, r.content
-                else:
-                    req = urllib.request.Request(url, headers=HEADERS)
-                    try:
-                        with urllib.request.urlopen(req, timeout=25) as r:
-                            code, body = r.status, r.read()
-                    except urllib.error.HTTPError as e:
-                        code, body = e.code, b""
-            except Exception:
-                if intento < 2: time.sleep(2); continue
-                raise ApiError("No hay conexión con Sofascore. Revisa tu internet.")
-            finally:
-                _last_call[0] = time.time()
-            with LOCK: STATE["consultas"] += 1
-            STATE["ultima"] = f"{code} {url}"
-            if code == 200:
-                return json.loads(body.decode("utf-8"))
-            if code == 404:
-                return None
-            if code == 429 and intento < 2:
-                time.sleep(8); continue
-            if code == 403:
-                raise ApiError("403")
-            raise ApiError(f"Sofascore respondió con el código {code}.")
-        raise ApiError("Sofascore no responde. Prueba de nuevo en un rato.")
+def odds_sport(sport):
+    """Cuotas de todos los próximos partidos de una competición (cuesta 1 crédito por mercado)."""
+    markets = "h2h,totals" if CUOTAS_GOLES else "h2h"
+    def load():
+        if DEMO: return demo_odds(sport)
+        if not ODDS_KEY: return []
+        q = urllib.parse.urlencode({"apiKey": ODDS_KEY, "regions": REGION, "markets": markets, "oddsFormat": "decimal", "dateFormat": "iso"})
+        code, body, hdr = _get_json(f"https://api.the-odds-api.com/v4/sports/{sport}/odds?{q}", {})
+        with LOCK:
+            STATE["consultas"] += 1
+            rem = {k.lower(): v for k, v in hdr.items()}.get("x-requests-remaining")
+            if rem is not None: STATE["creditos"] = int(float(rem))
+        if code == 200: return body or []
+        msg = (body or {}).get("message", "") if isinstance(body, dict) else ""
+        if code == 401: raise ApiError("La clave de The Odds API no es válida o se han gastado los créditos del mes. " + msg)
+        if code == 422 or code == 404: return []      # competición sin cuotas ahora mismo
+        if code == 429: raise ApiError("The Odds API: demasiadas consultas seguidas. Espera un momento.")
+        raise ApiError(f"The Odds API respondió {code}: {msg}")
+    return cached(f"odds/{sport}/{markets}/{REGION}", HORAS_CUOTAS * 3600, load)
 
-def soft(path, **kw):
-    try:
-        return fetch(path, **kw)
-    except ApiError as e:
-        if str(e) == "404": return None
-        raise
+# ---------------------------------------------------------------- nombres de equipos
+STOP = {"fc", "cf", "ac", "afc", "sc", "cd", "ud", "sd", "rcd", "club", "de", "del", "la", "sv", "fk", "sk", "ssc", "as", "us", "rc",
+        "calcio", "futbol", "football", "1", "04", "05", "07", "1899", "1900", "1909", "bc", "ca", "cp", "sad", "if", "bk", "vfb", "vfl", "tsg", "rb"}
+ALIAS = {"internazionale": "inter", "manchester united": "man united", "manchester city": "man city", "wolverhampton wanderers": "wolves",
+         "tottenham hotspur": "tottenham", "paris saint germain": "psg", "bayern munchen": "bayern munich", "atletico madrid": "atletico",
+         "club atletico de madrid": "atletico", "athletic club": "athletic bilbao", "borussia monchengladbach": "gladbach",
+         "nottingham forest": "nottm forest", "brighton hove albion": "brighton", "sporting clube de portugal": "sporting"}
+def norm(name):
+    s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    s = "".join(ch if ch.isalnum() else " " for ch in s)
+    s = " ".join(s.split())
+    for a, b in ALIAS.items():
+        if a in s: s = s.replace(a, b)
+    return " ".join(t for t in s.split() if t not in STOP) or s
+
+def same_team(a, b):
+    x, y = norm(a), norm(b)
+    if not x or not y: return 0.0
+    if x == y or x in y or y in x: return 1.0
+    tx, ty = set(x.split()), set(y.split())
+    jac = len(tx & ty) / max(len(tx | ty), 1)
+    return max(jac, difflib.SequenceMatcher(None, x, y).ratio())
+
+def local_day(iso):
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().date().isoformat()
 
 # ---------------------------------------------------------------- utilidades del modelo
 def pois(l, n=12):
@@ -208,550 +225,307 @@ def fit_lambdas(target, start=(1.4, 1.1)):
 def shrink(val, n, prior, k=4):
     return (val * n + prior * k) / (n + k) if n else prior
 
-def frac(v):
-    """Cuota fraccional de Sofascore ('6/5') a decimal (2.2)."""
-    try:
-        a, b = str(v).split("/")
-        return round(1 + float(a) / float(b), 2)
-    except Exception:
-        try: return float(v)
-        except Exception: return None
 
-# ---------------------------------------------------------------- datos de Sofascore (normalizados)
-FINISHED = ("finished",)
-
-def norm_event(e):
-    ut = (e.get("tournament") or {}).get("uniqueTournament") or {}
-    cat = (e.get("tournament") or {}).get("category") or {}
-    return {"id": e["id"], "inicio": dt.datetime.fromtimestamp(e["startTimestamp"], dt.timezone.utc).isoformat(),
-            "estado": (e.get("status") or {}).get("type", "notstarted"),
-            "estado_txt": (e.get("status") or {}).get("description", ""),
-            "liga": ut.get("name") or (e.get("tournament") or {}).get("name", ""), "liga_id": ut.get("id"),
-            "ronda": ((e.get("roundInfo") or {}).get("name") or (f"Jornada {e['roundInfo']['round']}" if (e.get("roundInfo") or {}).get("round") else "")),
-            "temporada_id": (e.get("season") or {}).get("id"), "pais": cat.get("name", ""),
-            "local": e["homeTeam"]["name"], "local_id": e["homeTeam"]["id"],
-            "visitante": e["awayTeam"]["name"], "visitante_id": e["awayTeam"]["id"],
-            "goles": [(e.get("homeScore") or {}).get("current"), (e.get("awayScore") or {}).get("current")]}
-
-def day_events_raw(fecha):
-    """Partidos del día. Sofascore ha usado varias formas de esta dirección: se prueban todas."""
-    base = f"/sport/football/scheduled-events/{fecha}"
-    d = soft(base)
-    if d and d.get("events"):
-        evs = list(d["events"])
-        extra = soft(base + "/inverse")          # partidos del día en otras zonas horarias
-        if extra: evs += extra.get("events", [])
-        return evs
-    evs, page = [], 1
-    while page <= 15:
-        d = soft(f"{base}/page/{page}")
-        if not d: break
-        evs += d.get("events", [])
-        if not d.get("hasNextPage"): break
-        page += 1
-    if evs: return evs
-    # plan B: partidos de cada competición elegida (próximos y recientes)
-    ligas = LIGAS or [7, 679, 17015, 8, 17, 23, 35, 34]
-    hoy = dt.date.today().isoformat()
-    for ut in ligas:
-        seasons = soft(f"/unique-tournament/{ut}/seasons")
-        if not seasons or not seasons.get("seasons"): continue
-        sid = seasons["seasons"][0]["id"]
-        kinds = ("next",) if fecha > hoy else ("last",) if fecha < hoy else ("next", "last")
-        for kind in kinds:
-            for page in (0, 1):
-                d = soft(f"/unique-tournament/{ut}/season/{sid}/events/{kind}/{page}")
-                if not d: break
-                evs += d.get("events", [])
-                if not d.get("hasNextPage"): break
-    if not evs:
-        raise ApiError("Sofascore no devolvió partidos para este día. Abre http://localhost:%d/api/diagnostico y mándale una captura a Claude." % PORT)
-    return evs
+# ---------------------------------------------------------------- partidos del día
+ESTADOS = {"SCHEDULED": "notstarted", "TIMED": "notstarted", "IN_PLAY": "inprogress", "PAUSED": "inprogress",
+           "LIVE": "inprogress", "FINISHED": "finished", "AWARDED": "finished"}
+ESTADO_TXT = {"POSTPONED": "Aplazado", "SUSPENDED": "Suspendido", "CANCELLED": "Cancelado", "PAUSED": "Descanso"}
 
 def day_fixtures(fecha):
-    out, seen = [], set()
-    for e in day_events_raw(fecha):
-        if e.get("id") in seen: continue
-        seen.add(e.get("id"))
-        try:
-            ev = norm_event(e)
-        except Exception:
-            continue
-        # Sofascore devuelve el día en UTC ampliado: nos quedamos con el día local pedido
-        local_day = dt.datetime.fromisoformat(ev["inicio"]).astimezone().date().isoformat()
-        if local_day != fecha: continue
-        if LIGAS and ev["liga_id"] not in LIGAS: continue
-        if e.get("tournament", {}).get("category", {}).get("sport", {}).get("slug", "football") != "football": continue
-        out.append(ev)
-    orden = {lid: i for i, lid in enumerate(LIGAS)}
-    out.sort(key=lambda x: (orden.get(x["liga_id"], 999), x["liga"], x["inicio"]))
-    return out
-
-def event(eid):
-    d = fetch(f"/event/{eid}", ttl=600)
-    return norm_event(d["event"])
-
-def standings(ut, season):
-    """Clasificación total, en casa y fuera. Devuelve {team_id: fila} y medias de la liga."""
-    if not ut or not season: return None
-    out = {}
-    for kind in ("total", "home", "away"):
-        d = soft(f"/unique-tournament/{ut}/season/{season}/standings/{kind}")
-        if not d or not d.get("standings"):
-            if kind == "total": return None
-            continue
-        for grp in d["standings"]:
-            for r in grp.get("rows", []):
-                t = out.setdefault(r["team"]["id"], {"nombre": r["team"]["name"]})
-                t[kind] = {"pj": r.get("matches", 0), "gf": r.get("scoresFor", 0), "gc": r.get("scoresAgainst", 0),
-                           "puesto": r.get("position"), "puntos": r.get("points"),
-                           "v": r.get("wins", 0), "e": r.get("draws", 0), "d": r.get("losses", 0)}
-    return out or None
-
-def last_events(team):
-    d = soft(f"/team/{team}/events/last/0") or {}
-    evs = [e for e in d.get("events", []) if (e.get("status") or {}).get("type") in FINISHED]
-    evs.sort(key=lambda e: e["startTimestamp"])
-    return evs[-PARTIDOS_FORMA:]
-
-STAT_KEYS = {"corners": ("cornerKicks", "Corner kicks"), "yellow": ("yellowCards", "Yellow cards"),
-             "fouls": ("fouls", "Fouls"), "sot": ("shotsOnGoal", "Shots on target"),
-             "shots": ("totalShotsOnGoal", "Total shots"), "xg": ("expectedGoals", "Expected goals")}
-
-def match_stats(eid):
-    d = soft(f"/event/{eid}/statistics", finished=True)
-    if not d: return None
-    per = next((p for p in d.get("statistics", []) if p.get("period") == "ALL"), None)
-    if not per: return None
-    out = {}
-    for g in per.get("groups", []):
-        for it in g.get("statisticsItems", []):
-            for k, (key, name) in STAT_KEYS.items():
-                if k in out: continue
-                if it.get("key") == key or it.get("name") == name:
-                    def num(v):
-                        try: return float(str(v).rstrip("%"))
-                        except Exception: return 0.0
-                    out[k] = (num(it.get("homeValue", it.get("home"))), num(it.get("awayValue", it.get("away"))))
-    return out
-
-def player_stats_from_past(team, evs):
-    """Suma por jugador minutos, tiros, faltas, goles y tarjetas de los últimos partidos."""
-    agg, n = {}, 0
-    for e in evs:
-        home = e["homeTeam"]["id"] == team
-        lu = soft(f"/event/{e['id']}/lineups", finished=True)
-        if not lu: continue
-        side = lu.get("home" if home else "away") or {}
-        n += 1
-        for p in side.get("players", []):
-            st = p.get("statistics") or {}
-            mins = st.get("minutesPlayed") or 0
-            if not mins: continue
-            pid = p["player"]["id"]
-            a = agg.setdefault(pid, {"nombre": p["player"].get("name", ""), "pos": p["player"].get("position") or p.get("position") or "",
-                                     "pj": 0, "titular": 0, "min": 0, "sot": 0, "shots": 0, "fc": 0, "fd": 0, "goles": 0, "y": 0})
-            a["pj"] += 1; a["min"] += mins; a["titular"] += 0 if p.get("substitute") else 1
-            sot = st.get("onTargetScoringAttempt") or 0
-            a["sot"] += sot
-            a["shots"] += sot + (st.get("shotOffTarget") or 0) + (st.get("blockedScoringAttempt") or 0) + (st.get("hitWoodwork") or 0)
-            a["fc"] += st.get("fouls") or 0; a["fd"] += st.get("wasFouled") or 0; a["goles"] += st.get("goals") or 0
-        inc = soft(f"/event/{e['id']}/incidents", finished=True) or {}
-        for i in inc.get("incidents", []):
-            if i.get("incidentType") == "card" and i.get("isHome") == home and i.get("incidentClass") in ("yellow", "yellowRed"):
-                pid = (i.get("player") or {}).get("id")
-                if pid in agg: agg[pid]["y"] += 1
-    return agg, n
-
-def odds(eid):
-    d = soft(f"/event/{eid}/odds/1/all")
-    out = {"1x2": {}, "dc": {}, "btts": {}, "goals": {}, "corners": {}, "cards": {}}
-    if not d: return out
-    for m in d.get("markets", []):
-        name = (m.get("marketName") or "").lower(); grp = str(m.get("choiceGroup") or "")
-        ch = {c.get("name"): frac(c.get("fractionalValue")) for c in m.get("choices", [])}
-        if name in ("full time", "1x2"): out["1x2"] = {"1": ch.get("1"), "X": ch.get("X"), "2": ch.get("2")}
-        elif name == "double chance": out["dc"] = ch
-        elif name == "both teams to score": out["btts"] = ch
-        elif name in ("match goals", "total goals") and grp:
-            out["goals"][grp] = ch
-        elif "corner" in name and grp and "half" not in name:
-            out["corners"][grp] = ch
-        elif ("card" in name or "booking" in name) and grp and "half" not in name:
-            out["cards"][grp] = ch
+    d0 = dt.date.fromisoformat(fecha)
+    hoy = dt.date.today()
+    STATE["aviso"] = None
+    by_lg = {}
+    fd_codes = [LG[c][2] for c in LIGAS if LG[c][2]]
+    if (FD_KEY or DEMO) and fd_codes:
+        ttl = 1800 if d0 >= hoy - dt.timedelta(days=1) else 7 * 86400
+        r = fd(f"/matches?dateFrom={d0 - dt.timedelta(days=1)}&dateTo={d0 + dt.timedelta(days=1)}&competitions={','.join(fd_codes)}", ttl)
+        for m in (r or {}).get("matches", []):
+            code = FD_BY_CODE.get((m.get("competition") or {}).get("code"))
+            if code and local_day(m["utcDate"]) == fecha:
+                by_lg.setdefault(code, []).append(m)
+    out = []
+    for code in LIGAS:
+        _, nombre, fdc, osport = LG[code]
+        evs = []
+        tiene_fd = bool(fdc and (FD_KEY or DEMO))
+        # solo se gastan créditos de cuotas si hay partidos ese día (o si football-data no cubre la competición)
+        if osport and (ODDS_KEY or DEMO) and d0 >= hoy and (not tiene_fd or code in by_lg):
+            try:
+                evs = [e for e in odds_sport(osport) if local_day(e["commence_time"]) == fecha]
+            except ApiError as e:
+                STATE["aviso"] = str(e)
+        usados = set()
+        for m in by_lg.get(code, []):
+            t0 = dt.datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00"))
+            mejor, score = None, 0
+            for e in evs:
+                if e["id"] in usados: continue
+                t1 = dt.datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
+                if abs((t1 - t0).total_seconds()) > 3 * 3600: continue
+                sc = min(same_team(m["homeTeam"].get("name"), e["home_team"]), same_team(m["awayTeam"].get("name"), e["away_team"]))
+                sc2 = min(same_team(m["homeTeam"].get("shortName") or "", e["home_team"]), same_team(m["awayTeam"].get("shortName") or "", e["away_team"]))
+                sc = max(sc, sc2)
+                if sc > score: mejor, score = e, sc
+            ev = mejor if score >= 0.75 else None
+            if ev: usados.add(ev["id"])
+            ft = (m.get("score") or {}).get("fullTime") or {}
+            fid = f"fd{m['id']}"
+            item = {"id": fid, "inicio": m["utcDate"], "estado": ESTADOS.get(m["status"], "notstarted"),
+                    "estado_txt": ESTADO_TXT.get(m["status"], ""), "liga": nombre, "liga_id": code, "pais": "",
+                    "ronda": f"Jornada {m['matchday']}" if m.get("matchday") else "",
+                    "local": m["homeTeam"].get("shortName") or m["homeTeam"].get("name"),
+                    "visitante": m["awayTeam"].get("shortName") or m["awayTeam"].get("name"),
+                    "goles": [ft.get("home"), ft.get("away")], "cuotas": bool(ev)}
+            FIXTURES[fid] = {"item": item, "code": code, "fd": m, "ev": ev}
+            out.append(item)
+        if not (tiene_fd and code in by_lg):          # competiciones que solo vienen de The Odds API
+            for e in evs:
+                if e["id"] in usados: continue
+                fid = f"od{e['id']}"
+                item = {"id": fid, "inicio": e["commence_time"], "estado": "notstarted", "estado_txt": "", "liga": nombre,
+                        "liga_id": code, "pais": "", "ronda": "", "local": e["home_team"], "visitante": e["away_team"],
+                        "goles": [None, None], "cuotas": True}
+                FIXTURES[fid] = {"item": item, "code": code, "fd": None, "ev": e}
+                out.append(item)
+    orden = {c: i for i, c in enumerate(LIGAS)}
+    out.sort(key=lambda x: (orden.get(x["liga_id"], 99), x["inicio"]))
     return out
 
 # ---------------------------------------------------------------- análisis
-def market(id_, grupo, nombre, p, cuota=None, ok=True):
+def market(id_, grupo, nombre, p, cuota=None, ok=True, casa=None):
     p = max(min(p, 0.999), 0.001)
     ev = (p * cuota - 1) if cuota else None
     return {"id": id_, "grupo": grupo, "nombre": nombre, "p": round(p, 4), "justa": round(1 / p, 2),
-            "cuota": cuota, "valor": round(ev, 4) if ev is not None else None, "pick": ok}
+            "cuota": cuota, "casa": casa if cuota else None, "valor": round(ev, 4) if ev is not None else None, "pick": ok}
 
 def devig(prices):
     inv = [1 / x for x in prices]
     s = sum(inv)
     return [v / s for v in inv], s - 1
 
-def gline(g):  # 2.5 -> "2.5"
-    return ("%g" % g)
+def standings_model(fdc, m):
+    st = fd(f"/competitions/{fdc}/standings", 6 * 3600)
+    if not st or not st.get("standings"): return None, {}
+    tabs = {}
+    for s in st["standings"]:
+        tabs.setdefault(s.get("type", "TOTAL"), []).extend(s.get("table", []))
+    total, home, away = tabs.get("TOTAL", []), tabs.get("HOME", []), tabs.get("AWAY", [])
+    def avg(rows, k="goalsFor"):
+        pj = sum(r.get("playedGames", 0) for r in rows)
+        return sum(r.get(k, 0) for r in rows) / pj if pj else None
+    lh, la = avg(home), avg(away)
+    if not lh or not la:
+        a = avg(total) or 1.35
+        lh, la = a * 1.12, a * 0.88
+    row = lambda rows, t: next((r for r in rows if r["team"]["id"] == t), None)
+    hid, aid = m["homeTeam"]["id"], m["awayTeam"]["id"]
+    th, ta = row(total, hid), row(total, aid)
+    rh, ra = row(home, hid) or th, row(away, aid) or ta
+    if not rh or not ra: return None, {}
+    hp, ap = rh.get("playedGames", 0), ra.get("playedGames", 0)
+    h_for = shrink(rh["goalsFor"] / hp if hp else lh, hp, lh)
+    h_ag = shrink(rh["goalsAgainst"] / hp if hp else la, hp, la)
+    a_for = shrink(ra["goalsFor"] / ap if ap else la, ap, la)
+    a_ag = shrink(ra["goalsAgainst"] / ap if ap else lh, ap, lh)
+    lam = ((h_for / lh) * (a_ag / lh) * lh, (a_for / la) * (h_ag / la) * la)
+    tabla = {}
+    for side, r in (("local", th), ("visitante", ta)):
+        if r:
+            forma = (r.get("form") or "").replace(",", "").replace("W", "V").replace("D", "E").replace("L", "D")
+            tabla[side] = {"puesto": r.get("position"), "puntos": r.get("points"),
+                           "forma": forma or f"{r.get('won', 0)}V {r.get('draw', 0)}E {r.get('lost', 0)}D"}
+    return lam, tabla
 
-def analyze(eid):
-    f = event(eid)
-    hid, aid = f["local_id"], f["visitante_id"]
-    hn, an = f["local"], f["visitante"]
-    notas = []
-
-    # 1) goles esperados del modelo
-    tab = standings(f["liga_id"], f["temporada_id"])
-    lam_model, tabla = None, {}
-    if tab and hid in tab and aid in tab:
-        rows = list(tab.values())
-        def lg_avg(kind, key):
-            pj = sum(r[kind]["pj"] for r in rows if kind in r); g = sum(r[kind][key] for r in rows if kind in r)
-            return g / pj if pj else None
-        lh, la = lg_avg("home", "gf"), lg_avg("away", "gf")
-        if not lh or not la:   # competición sin clasificación local/visitante (fase liga europea)
-            avg = lg_avg("total", "gf") or 1.35
-            lh, la = avg * 1.12, avg * 0.88
-        rh, ra = tab[hid], tab[aid]
-        hh = rh.get("home") or {k: v for k, v in rh["total"].items()}
-        aa = ra.get("away") or {k: v for k, v in ra["total"].items()}
-        h_for = shrink(hh["gf"] / hh["pj"] if hh["pj"] else lh, hh["pj"], lh)
-        h_ag = shrink(hh["gc"] / hh["pj"] if hh["pj"] else la, hh["pj"], la)
-        a_for = shrink(aa["gf"] / aa["pj"] if aa["pj"] else la, aa["pj"], la)
-        a_ag = shrink(aa["gc"] / aa["pj"] if aa["pj"] else lh, aa["pj"], lh)
-        lam_model = ((h_for / lh) * (a_ag / lh) * lh, (a_for / la) * (h_ag / la) * la)
-        for side, r in (("local", rh), ("visitante", ra)):
-            t = r["total"]
-            tabla[side] = {"puesto": t["puesto"], "puntos": t["puntos"], "forma": f"{t['v']}V {t['e']}E {t['d']}D", "pj": t["pj"], "gf": t["gf"], "gc": t["gc"]}
-    ev_h, ev_a = last_events(hid), last_events(aid)
-
-    def team_recent(team, evs):
-        agg = {k: [0.0, 0.0] for k in ("corners", "yellow", "fouls", "sot", "shots", "goals", "xg")}
-        n = nx = 0
-        for e in evs:
-            home = e["homeTeam"]["id"] == team
-            gf = (e.get("homeScore") or {}).get("current") if home else (e.get("awayScore") or {}).get("current")
-            ga = (e.get("awayScore") or {}).get("current") if home else (e.get("homeScore") or {}).get("current")
-            st = match_stats(e["id"])
-            if not st: continue
-            n += 1
-            agg["goals"][0] += gf or 0; agg["goals"][1] += ga or 0
-            for k in ("corners", "yellow", "fouls", "sot", "shots"):
-                if k in st:
-                    mine, opp = st[k] if home else st[k][::-1]
-                    agg[k][0] += mine; agg[k][1] += opp
-            if "xg" in st:
-                nx += 1; mine, opp = st["xg"] if home else st["xg"][::-1]
-                agg["xg"][0] += mine; agg["xg"][1] += opp
-        if not n: return None
-        res = {"n": n, **{k: {"favor": v[0] / n, "contra": v[1] / n} for k, v in agg.items() if k != "xg"}}
-        if nx: res["xg"] = {"favor": agg["xg"][0] / nx, "contra": agg["xg"][1] / nx}
-        return res
-    rs_h, rs_a = team_recent(hid, ev_h), team_recent(aid, ev_a)
-
-    if lam_model is None:
-        if rs_h and rs_a:
-            gh = (rs_h.get("xg") or rs_h["goals"]); ga_ = (rs_a.get("xg") or rs_a["goals"])
-            lam_model = (max(0.2, (gh["favor"] + ga_["contra"]) / 2 * 1.08), max(0.2, (ga_["favor"] + gh["contra"]) / 2 * 0.92))
-            notas.append("Sin clasificación para esta competición: goles esperados a partir de los últimos partidos de cada equipo.")
+def market_odds(ev):
+    """Consenso sin margen (Pinnacle si está; si no, media de casas) y mejor cuota de cada resultado."""
+    res = {"cons": None, "fuente": "", "margen": None, "best": {}, "tot_best": {}, "over25": None, "n": 0}
+    if not ev: return res
+    h2h, margins, ov = [], [], []
+    for b in ev.get("bookmakers", []):
+        for mk in b.get("markets", []):
+            if mk["key"] == "h2h":
+                o = {x["name"]: x["price"] for x in mk["outcomes"]}
+                trio = (o.get(ev["home_team"]), o.get("Draw"), o.get(ev["away_team"]))
+                if all(trio):
+                    h2h.append((b["key"], trio)); margins.append(sum(1 / x for x in trio) - 1)
+                    for k, v in zip(("1", "X", "2"), trio):
+                        if v > res["best"].get(k, (0, ""))[0]: res["best"][k] = (v, b["title"])
+            elif mk["key"] == "totals":
+                pair = {}
+                for x in mk["outcomes"]:
+                    key = (x["name"], float(x.get("point", 0)))
+                    if x["price"] > res["tot_best"].get(key, (0, ""))[0]: res["tot_best"][key] = (x["price"], b["title"])
+                    if float(x.get("point", 0)) == 2.5: pair[x["name"]] = x["price"]
+                if "Over" in pair and "Under" in pair: ov.append(devig([pair["Over"], pair["Under"]])[0][0])
+    res["n"] = len(h2h)
+    if h2h:
+        pin = [t for k, t in h2h if k == "pinnacle"]
+        if pin:
+            res["cons"], _ = devig(list(pin[0])); res["fuente"] = "Pinnacle"
         else:
-            lam_model = (1.4, 1.1)
-            notas.append("Pocos datos de los equipos: el modelo usa valores medios.")
-    elif rs_h and rs_a and rs_h.get("xg") and rs_a.get("xg"):
-        # mezcla suave con los goles esperados (xG) recientes
-        xh = (rs_h["xg"]["favor"] + rs_a["xg"]["contra"]) / 2 * 1.05
-        xa = (rs_a["xg"]["favor"] + rs_h["xg"]["contra"]) / 2 * 0.95
-        lam_model = (0.7 * lam_model[0] + 0.3 * xh, 0.7 * lam_model[1] + 0.3 * xa)
-    lam_model = (min(max(lam_model[0], 0.15), 4.5), min(max(lam_model[1], 0.15), 4.5))
+            ps = [devig(list(t))[0] for _, t in h2h]
+            res["cons"] = [sum(p[i] for p in ps) / len(ps) for i in range(3)]
+            res["fuente"] = f"media de {len(h2h)} casas"
+        res["margen"] = sorted(margins)[len(margins) // 2]
+    if ov: res["over25"] = sum(ov) / len(ov)
+    return res
 
-    # 2) mezcla con el mercado
-    od = odds(eid)
-    p_model = hda(score_matrix(*lam_model))
-    mw = od["1x2"]
-    margen = p_mkt = None
-    if all(mw.get(k) for k in ("1", "X", "2")) and PESO_MERCADO > 0:
-        p_mkt, margen = devig([mw["1"], mw["X"], mw["2"]])
-        target = [PESO_MERCADO * p_mkt[i] + (1 - PESO_MERCADO) * p_model[i] for i in range(3)]
-        lam = fit_lambdas(target, lam_model)
-        g25 = od["goals"].get("2.5", {})
-        if g25.get("Over") and g25.get("Under"):
-            (p_over, _), _ = devig([g25["Over"], g25["Under"]])
+def analyze(fid):
+    f = FIXTURES.get(fid)
+    if not f: raise ApiError("Vuelve a cargar la lista de partidos y elige el partido otra vez.")
+    it, code, m, ev = f["item"], f["code"], f["fd"], f["ev"]
+    hn, an = it["local"], it["visitante"]
+    fdc = LG[code][2]
+    notas = []
+    lam_model, tabla = (None, {})
+    if m and fdc:
+        try: lam_model, tabla = standings_model(fdc, m)
+        except ApiError as e: notas.append(str(e))
+    mo = market_odds(ev)
+    p_model = hda(score_matrix(*lam_model)) if lam_model else None
+    if mo["cons"] and p_model:
+        target = [PESO_MERCADO * mo["cons"][i] + (1 - PESO_MERCADO) * p_model[i] for i in range(3)]
+    elif mo["cons"]:
+        target = mo["cons"]
+        notas.append("Probabilidades sacadas del consenso de las casas: esta competición no tiene clasificación en el plan gratis de football-data.")
+    elif p_model:
+        target = None
+    else:
+        target = None
+        notas.append("Sin clasificación ni cuotas para este partido: el modelo usa valores medios.")
+    lam = fit_lambdas(target, lam_model or (1.4, 1.1)) if target else (lam_model or (1.4, 1.1))
+    if mo["over25"] is not None:              # nivel de goles: el del mercado de más/menos 2,5
+        M = score_matrix(*lam)
+        cur = sum(M[i][j] for i in range(11) for j in range(11) if i + j > 2)
+        tgt = (PESO_MERCADO if lam_model else 1.0) * mo["over25"] + (1 - (PESO_MERCADO if lam_model else 1.0)) * cur
+        for _ in range(30):
             M = score_matrix(*lam)
             cur = sum(M[i][j] for i in range(11) for j in range(11) if i + j > 2)
-            target_over = PESO_MERCADO * p_over + (1 - PESO_MERCADO) * cur
-            for _ in range(30):
-                M = score_matrix(*lam)
-                cur = sum(M[i][j] for i in range(11) for j in range(11) if i + j > 2)
-                if abs(cur - target_over) < 0.003: break
-                k = 1.03 if cur < target_over else 0.97
-                lam = (lam[0] * k, lam[1] * k)
-    else:
-        lam = lam_model
-        notas.append("Sofascore no tiene cuotas para este partido: solo probabilidades del modelo. Puedes escribir las de tu casa.")
+            if abs(cur - tgt) < 0.003: break
+            k = 1.03 if cur < tgt else 0.97
+            lam = (lam[0] * k, lam[1] * k)
+    if not ev:
+        notas.append("Sin cuotas de las casas para este partido. Escribe las de tu casa para ver el valor." if (ODDS_KEY or DEMO)
+                     else "Añade tu clave gratuita de The Odds API en config.ini para ver cuotas y valor.")
     lh, la = lam
     M = score_matrix(lh, la)
     N = len(M) - 1
     def S(cond):
         return sum(M[i][j] for i in range(N + 1) for j in range(N + 1) if cond(i, j))
     H, X, A = hda(M)
-    dc, bt = od["dc"], od["btts"]
-    mk = [market("1", "Resultado", f"Gana {hn}", H, mw.get("1")),
-          market("X", "Resultado", "Empate", X, mw.get("X")),
-          market("2", "Resultado", f"Gana {an}", A, mw.get("2")),
-          market("1X", "Doble oportunidad", f"{hn} o empate", H + X, dc.get("1X")),
-          market("X2", "Doble oportunidad", f"Empate o {an}", X + A, dc.get("X2")),
-          market("12", "Doble oportunidad", "No hay empate", H + A, dc.get("12"))]
+    b = mo["best"]
+    bo = lambda k: {"cuota": b[k][0], "casa": b[k][1]} if k in b else {}
+    mk = [market("1", "Resultado", f"Gana {hn}", H, **bo("1")),
+          market("X", "Resultado", "Empate", X, **bo("X")),
+          market("2", "Resultado", f"Gana {an}", A, **bo("2")),
+          market("1X", "Doble oportunidad", f"{hn} o empate", H + X),
+          market("X2", "Doble oportunidad", f"Empate o {an}", X + A),
+          market("12", "Doble oportunidad", "No hay empate", H + A),
+          market("DNB1", "Doble oportunidad", f"{hn} (empate no válido)", H / (H + A)),
+          market("DNB2", "Doble oportunidad", f"{an} (empate no válido)", A / (H + A))]
     for g in (0.5, 1.5, 2.5, 3.5, 4.5):
-        o = S(lambda i, j: i + j > g); s = str(g).replace(".", ","); bk = od["goals"].get(gline(g), {})
-        mk.append(market(f"O{g}", "Goles", f"Más de {s} goles", o, bk.get("Over"), g >= 1.5))
-        mk.append(market(f"U{g}", "Goles", f"Menos de {s} goles", 1 - o, bk.get("Under"), 2 <= g <= 3.5))
+        o = S(lambda i, j: i + j > g); s = str(g).replace(".", ",")
+        bov = mo["tot_best"].get(("Over", g), (None, None)); bun = mo["tot_best"].get(("Under", g), (None, None))
+        mk.append(market(f"O{g}", "Goles", f"Más de {s} goles", o, bov[0], g >= 1.5, bov[1]))
+        mk.append(market(f"U{g}", "Goles", f"Menos de {s} goles", 1 - o, bun[0], 2 <= g <= 3.5, bun[1]))
     by = S(lambda i, j: i > 0 and j > 0)
-    mk += [market("BTTS", "Goles", "Ambos marcan: sí", by, bt.get("Yes")),
-           market("NOBTTS", "Goles", "Ambos marcan: no", 1 - by, bt.get("No")),
-           market("HS", "Goles", f"{hn} marca", S(lambda i, j: i > 0)),
-           market("AS", "Goles", f"{an} marca", S(lambda i, j: j > 0)),
-           market("H15", "Goles", f"{hn} más de 1,5 goles", S(lambda i, j: i > 1)),
-           market("A15", "Goles", f"{an} más de 1,5 goles", S(lambda i, j: j > 1))]
-
-    # 3) córners, tarjetas, faltas y tiros a puerta (equipo)
-    stats_out = {}
-    if rs_h and rs_a:
-        specs = [("corners", "Córners", (7.5, 8.5, 9.5, 10.5, 11.5), od["corners"]),
-                 ("yellow", "Tarjetas", (2.5, 3.5, 4.5, 5.5, 6.5), od["cards"]),
-                 ("fouls", "Faltas", (19.5, 21.5, 23.5, 25.5), {}),
-                 ("sot", "Tiros a puerta", (6.5, 7.5, 8.5, 9.5, 10.5), {})]
-        for k, label, lines, book in specs:
-            eh = (rs_h[k]["favor"] + rs_a[k]["contra"]) / 2
-            ea = (rs_a[k]["favor"] + rs_h[k]["contra"]) / 2
-            tot = eh + ea
-            stats_out[k] = {"local": round(eh, 2), "visitante": round(ea, 2), "total": round(tot, 2)}
-            for g in lines:
-                po = nb_at_least(tot, int(g) + 1, DISP[k]); s = str(g).replace(".", ","); bk = book.get(gline(g), {})
-                mk.append(market(f"{k}O{g}", label, f"Más de {s} {label.lower()}", po, bk.get("Over")))
-                mk.append(market(f"{k}U{g}", label, f"Menos de {s} {label.lower()}", 1 - po, bk.get("Under")))
-            for side, e, nm in (("H", eh, hn), ("A", ea, an)):
-                for g in ((3.5, 4.5, 5.5) if k == "corners" else (1.5, 2.5) if k == "yellow" else (3.5, 4.5) if k == "sot" else ()):
-                    s = str(g).replace(".", ",")
-                    mk.append(market(f"{k}{side}{g}", label, f"{nm}: más de {s} {label.lower()}", nb_at_least(e, int(g) + 1, DISP[k] / 2)))
-        stats_out["muestra"] = {"local": rs_h["n"], "visitante": rs_a["n"]}
-        if rs_h.get("xg") and rs_a.get("xg"):
-            stats_out["xg"] = {"local": round(rs_h["xg"]["favor"], 2), "visitante": round(rs_a["xg"]["favor"], 2),
-                               "local_contra": round(rs_h["xg"]["contra"], 2), "visitante_contra": round(rs_a["xg"]["contra"], 2)}
-    else:
-        notas.append("No hay estadísticas recientes suficientes para córners, tarjetas y faltas.")
-
-    # 4) jugadores (últimos partidos de cada equipo)
-    xi = set()
-    kickoff = dt.datetime.fromisoformat(f["inicio"])
-    mins_to_ko = (kickoff - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
-    if -130 < mins_to_ko < 100:
-        lu = soft(f"/event/{eid}/lineups", ttl=600)
-        if lu and lu.get("confirmed"):
-            xi = {p["player"]["id"] for s in ("home", "away") for p in (lu.get(s) or {}).get("players", []) if not p.get("substitute")}
-            notas.append("Alineaciones oficiales cargadas: los jugadores del once están marcados con ★.")
-    jug = []
-    for side, team, evs, lam_t, rs in (("local", hid, ev_h, lh, rs_h), ("visitante", aid, ev_a, la, rs_a)):
-        agg, n = player_stats_from_past(team, evs)
-        if not n: continue
-        ctx = 1.0
-        if rs and rs["goals"]["favor"] > 0:
-            ctx = min(max(lam_t / max(rs["goals"]["favor"], 0.4), 0.6), 1.6)
-        for pid, a in agg.items():
-            if a["min"] < 90: continue
-            per = lambda v: v / a["min"] * 90
-            m_exp = min(a["min"] / n, 90)                 # minutos medios por partido del equipo (incluye rotaciones)
-            if xi: m_exp = max(m_exp, 82) if pid in xi else min(m_exp, 22)
-            f90 = m_exp / 90
-            r_sot, r_sh, r_gl = per(a["sot"]) * ctx, per(a["shots"]) * ctx, per(a["goles"]) * ctx
-            r_fc, r_fd, r_y = per(a["fc"]), per(a["fd"]), per(a["y"])
-            pos = {"G": "Portero", "D": "Defensa", "M": "Centrocampista", "F": "Delantero"}.get(a["pos"], a["pos"])
-            jug.append({"equipo": side, "nombre": a["nombre"], "posicion": pos, "titular": pid in xi,
-                        "pj": a["pj"], "minutos": a["min"], "min_esperados": round(m_exp), "muestra": n,
-                        "por90": {"tiros_puerta": round(r_sot, 2), "tiros": round(r_sh, 2), "goles": round(r_gl, 2),
-                                  "faltas_hechas": round(r_fc, 2), "faltas_recibidas": round(r_fd, 2), "amarillas": round(r_y, 2)},
-                        "p": {"gol": round(p_at_least(r_gl * f90, 1), 4),
-                              "tiro_puerta_1": round(p_at_least(r_sot * f90, 1), 4), "tiro_puerta_2": round(p_at_least(r_sot * f90, 2), 4),
-                              "tiro_1": round(p_at_least(r_sh * f90, 1), 4), "tiro_2": round(p_at_least(r_sh * f90, 2), 4),
-                              "falta_hecha_1": round(p_at_least(r_fc * f90, 1), 4), "falta_hecha_2": round(p_at_least(r_fc * f90, 2), 4),
-                              "falta_recibida_1": round(p_at_least(r_fd * f90, 1), 4), "falta_recibida_2": round(p_at_least(r_fd * f90, 2), 4),
-                              "amarilla": round(p_at_least(r_y * f90, 1), 4)},
-                        "cuota_gol": None})
-    jug.sort(key=lambda j: -j["min_esperados"] * (j["por90"]["tiros"] + j["por90"]["faltas_hechas"] + 0.1))
-    for j in jug:
-        nm, ok = j["nombre"], j["min_esperados"] >= 60 and j["pj"] >= 3
-        mk.append(market(f"G-{nm}", "Goleador", f"{nm} marca", j["p"]["gol"], None, ok))
-        mk.append(market(f"SOT-{nm}", "Jugador", f"{nm}: 1+ tiro a puerta", j["p"]["tiro_puerta_1"], None, ok))
-        mk.append(market(f"FC-{nm}", "Jugador", f"{nm}: 2+ faltas cometidas", j["p"]["falta_hecha_2"], None, ok))
-        mk.append(market(f"FD-{nm}", "Jugador", f"{nm}: 2+ faltas recibidas", j["p"]["falta_recibida_2"], None, ok))
-        mk.append(market(f"Y-{nm}", "Jugador", f"{nm}: ve amarilla", j["p"]["amarilla"], None, ok))
-
+    mk += [market("BTTS", "Goles", "Ambos marcan: sí", by), market("NOBTTS", "Goles", "Ambos marcan: no", 1 - by),
+           market("HS", "Goles", f"{hn} marca", S(lambda i, j: i > 0)), market("AS", "Goles", f"{an} marca", S(lambda i, j: j > 0)),
+           market("H15", "Goles", f"{hn} más de 1,5 goles", S(lambda i, j: i > 1)), market("A15", "Goles", f"{an} más de 1,5 goles", S(lambda i, j: j > 1)),
+           market("HW0", "Resultado", f"{hn} gana sin recibir gol", S(lambda i, j: i > j and j == 0)),
+           market("AW0", "Resultado", f"{an} gana sin recibir gol", S(lambda i, j: j > i and i == 0))]
     sc = sorted(((i, j, M[i][j]) for i in range(N + 1) for j in range(N + 1)), key=lambda t: -t[2])[:5]
-    return {"id": eid, "liga": f["liga"], "pais": f["pais"], "ronda": f["ronda"], "inicio": f["inicio"], "estado": f["estado"],
+    return {"id": fid, "liga": it["liga"], "pais": "", "ronda": it.get("ronda", ""), "inicio": it["inicio"], "estado": it["estado"],
             "local": hn, "visitante": an, "tabla": tabla,
             "goles_esperados": {"local": round(lh, 2), "visitante": round(la, 2)},
-            "modelo_1x2": [round(x, 4) for x in p_model], "mercado_1x2": [round(x, 4) for x in p_mkt] if p_mkt else None,
-            "margen_casa": round(margen, 4) if margen is not None else None,
+            "modelo_1x2": [round(x, 4) for x in p_model] if p_model else None,
+            "mercado_1x2": [round(x, 4) for x in mo["cons"]] if mo["cons"] else None,
+            "consenso": mo["fuente"], "casas": mo["n"],
+            "margen_casa": round(mo["margen"], 4) if mo["margen"] is not None else None,
             "final_1x2": [round(H, 4), round(X, 4), round(A, 4)],
             "marcadores": [[i, j, round(v, 4)] for i, j, v in sc],
             "matriz": [[round(M[i][j], 4) for j in range(6)] for i in range(6)],
-            "estadisticas": stats_out, "jugadores": jug, "mercados": mk, "notas": notas,
-            "con_cuotas": bool(p_mkt)}
+            "estadisticas": {}, "jugadores": [], "mercados": mk, "notas": notas, "con_cuotas": bool(mo["cons"])}
 
-# ---------------------------------------------------------------- modo demostración (imita el formato de Sofascore)
-DEMO_T = {8: ("LaLiga", "Spain", ["Real Madrid", "Barcelona", "Atlético Madrid", "Real Betis", "Sevilla", "Villarreal", "Athletic Club", "Real Sociedad"]),
-          17: ("Premier League", "England", ["Arsenal", "Manchester City", "Liverpool", "Chelsea", "Brighton", "Newcastle", "Aston Villa", "Tottenham"]),
-          679: ("UEFA Europa League", "Europe", ["Olympique Lyonnais", "Celta Vigo", "Bayer Leverkusen", "Beşiktaş", "AC Milan", "Sunderland", "Benfica", "Juventus"]),
-          17015: ("UEFA Conference League", "Europe", ["Fiorentina", "Rapid Wien", "Lens", "Legia Warszawa", "Hearts", "Gent", "Shamrock Rovers", "Omonia"])}
-NAMES = ["Álvaro Ruiz", "Marco Rossi", "Lucas Silva", "Jonas Müller", "Iker Mora", "Théo Martin", "Nico Vega", "Dani Costa", "Sergi Roca",
-         "Luka Novak", "Mateo Pérez", "Bruno Lima", "Ansu Gil", "Rafa Sanz", "Pedro Duro", "Hugo Berg", "Ola Fati"]
-POS = ["G", "D", "D", "D", "D", "M", "M", "M", "F", "F", "F", "D", "M", "M", "F", "F", "D"]
-DEMO_TEAMS_OF = {}
-def _demo_ev(ut, k, ts, status="notstarted", gh=None, ga=None, hid=None, aid=None):
-    ln, co, teams = DEMO_T[ut]
-    hid = hid or ut * 100 + k; aid = aid or ut * 100 + k + 1
-    nm = lambda t: DEMO_T[t // 100][2][t % 100] if t // 100 in DEMO_T and t % 100 < 8 else f"Rival {t % 1000}"
-    eid = ut * 1000 + k if status == "notstarted" else hid * 1000 + int(ts) % 997
-    DEMO_TEAMS_OF[eid] = (hid, aid)
-    return {"id": eid, "startTimestamp": int(ts),
-            "status": {"type": status, "description": "Not started" if status == "notstarted" else "Ended"},
-            "tournament": {"name": ln, "uniqueTournament": {"id": ut, "name": ln}, "category": {"name": co, "sport": {"slug": "football"}}},
-            "season": {"id": 70000 + ut}, "roundInfo": {"round": 15},
-            "homeTeam": {"id": hid, "name": nm(hid)}, "awayTeam": {"id": aid, "name": nm(aid)},
-            "homeScore": {"current": gh}, "awayScore": {"current": ga}}
-def demo_api(path):
+# ---------------------------------------------------------------- modo demostración (imita los formatos reales)
+_h = lambda x: zlib.crc32(str(x).encode())
+DEMO_T = {"CL": ["Real Madrid", "Arsenal", "Bayern München", "Inter", "Liverpool", "Paris Saint-Germain"],
+          "PD": ["FC Barcelona", "Club Atlético de Madrid", "Real Betis Balompié", "Sevilla FC", "Villarreal CF", "Athletic Club"],
+          "PL": ["Arsenal FC", "Manchester City FC", "Chelsea FC", "Brighton & Hove Albion FC", "Newcastle United FC", "Aston Villa FC"],
+          "EL": ["Olympique Lyonnais", "Celta Vigo", "Bayer Leverkusen", "Besiktas JK", "AC Milan", "Benfica"],
+          "ECL": ["Fiorentina", "Rapid Wien", "RC Lens", "Legia Warsaw", "Hearts", "KAA Gent"]}
+ODDS_NAME = lambda n: n.replace(" FC", "").replace("Club Atlético de Madrid", "Atlético Madrid").replace("Real Betis Balompié", "Real Betis").replace("Bayern München", "Bayern Munich")
+def demo_fd(path):
     rnd = random.Random(path)
-    p = path.strip("/").split("/")
-    if path.startswith("/sport/football/scheduled-events/"):
-        if len(p) != 4: return None   # /inverse y /page/N no existen en la demo
-        day = dt.datetime.fromisoformat(p[3] + "T00:00:00").astimezone()
-        evs = []
-        for ut in DEMO_T:
-            for k in range(0, 8, 2):
-                evs.append(_demo_ev(ut, k, day.timestamp() + 3600 * (18 + (k // 2) % 3) + (2700 if k % 4 == 0 else 0)))
-        return {"events": evs}
-    if p[0] == "event" and len(p) == 2:
-        eid = int(p[1]); ut, k = eid // 1000, eid % 1000
-        ts = dt.datetime.combine(dt.date.today(), dt.time(20, 0)).astimezone().timestamp()
-        return {"event": _demo_ev(ut, k, ts)}
-    if p[0] == "unique-tournament":
-        ut, kind = int(p[1]), p[-1]; rows = []
-        if ut == 17015 and kind != "total": return None
-        for k, name in enumerate(DEMO_T[ut][2]):
-            s = 1.35 - k * 0.07; pj = 14 if kind == "total" else 7
-            gf = {"total": 28 * s, "home": 7 * 1.75 * s, "away": 7 * 1.3 * s}[kind]
-            gc = {"total": 14 / s, "home": 7 * 1.0 / s, "away": 7 * 1.35 / s}[kind]
-            rows.append({"team": {"id": ut * 100 + k, "name": name}, "position": k + 1, "matches": pj, "wins": 9 - k, "draws": 3, "losses": k + 2,
-                         "scoresFor": int(gf), "scoresAgainst": int(gc), "points": 30 - k * 3})
-        return {"standings": [{"rows": rows}]}
-    if p[0] == "team" and "last" in p:
-        t = int(p[1]); evs = []; now = time.time()
-        for i in range(8):
-            opp = 900000 + t * 10 + i; home = i % 2 == 0
-            ts = now - (i + 1) * 7 * 86400
-            evs.append(_demo_ev(t // 100 if t // 100 in DEMO_T else 8, 0, ts, "finished", rnd.randint(0, 3), rnd.randint(0, 2),
-                                hid=t if home else opp, aid=opp if home else t))
-        return {"events": evs}
-    if p[0] == "event" and p[-1] == "statistics":
-        def it(key, name, h, a): return {"key": key, "name": name, "homeValue": h, "awayValue": a, "home": str(h), "away": str(a)}
-        g = lambda m, s: max(0, round(rnd.gauss(m, s)))
-        items = [it("cornerKicks", "Corner kicks", g(5, 1.8), g(4.4, 1.8)), it("yellowCards", "Yellow cards", g(2, 1), g(2.2, 1)),
-                 it("fouls", "Fouls", g(11.5, 2.5), g(12, 2.5)), it("shotsOnGoal", "Shots on target", g(4.5, 1.7), g(3.9, 1.7)),
-                 it("totalShotsOnGoal", "Total shots", g(13, 3), g(11, 3)), it("expectedGoals", "Expected goals", round(abs(rnd.gauss(1.45, .5)), 2), round(abs(rnd.gauss(1.15, .5)), 2))]
-        return {"statistics": [{"period": "ALL", "groups": [{"groupName": "Match overview", "statisticsItems": items}]}]}
-    if p[0] == "event" and p[-1] == "lineups":
-        eid = int(p[1])
-        if eid // 1000 in DEMO_T and eid % 1000 < 8: return {"confirmed": False, "home": {"players": []}, "away": {"players": []}}
-        def side(base):
-            out = []
-            for i in range(17):
-                pos = POS[i]; sub = i >= 11
-                mins = 0 if (sub and rnd.random() < 0.35) else (rnd.randint(10, 35) if sub else rnd.choice([90, 90, 90, 78, 65]))
-                att = {"F": 1.0, "M": 0.45, "D": 0.15, "G": 0}[pos]; f = mins / 90
-                pois_ = lambda l: sum(1 for _ in range(10) if rnd.random() < l / 10)
-                out.append({"player": {"id": base * 100 + i, "name": NAMES[(i + base) % 17], "position": pos}, "substitute": sub,
-                            "statistics": {"minutesPlayed": mins, "onTargetScoringAttempt": pois_(1.1 * att * f), "shotOffTarget": pois_(1.0 * att * f),
-                                           "blockedScoringAttempt": pois_(0.6 * att * f), "fouls": pois_((1.3 if pos in "DM" else 0.9 if pos == "F" else 0.05) * f),
-                                           "wasFouled": pois_((1.6 if pos == "F" else 1.1 if pos == "M" else 0.5) * f), "goals": pois_(0.4 * att * f)}})
-            return {"players": out}
-        hid, aid = DEMO_TEAMS_OF.get(eid, (eid // 1000, eid // 1000 + 1))
-        return {"confirmed": True, "home": side(hid), "away": side(aid)}
-    if p[0] == "event" and p[-1] == "incidents":
-        return {"incidents": [{"incidentType": "card", "incidentClass": "yellow", "isHome": rnd.random() < .5,
-                               "player": {"id": DEMO_TEAMS_OF.get(int(p[1]), (int(p[1]) // 1000,))[0] * 100 + rnd.randint(1, 10)}} for _ in range(rnd.randint(2, 6))]}
-    if p[0] == "event" and p[-1] == "all":
-        eid = int(p[1]); ut, k = eid // 1000, eid % 1000
-        if ut == 17015: return None
-        s = (k / 2) * 0.12; h, d, a = 0.47 - s * 0.4, 0.26, 0.27 + s * 0.4
-        def fr(q):
-            dec_ = 1 / (q * 1.06) * rnd.uniform(0.97, 1.04)
-            return f"{round((dec_ - 1) * 100)}/100"
-        ch = lambda pairs: [{"name": n, "fractionalValue": fr(q)} for n, q in pairs]
-        return {"markets": [{"marketName": "Full time", "choices": ch([("1", h), ("X", d), ("2", a)])},
-                            {"marketName": "Double chance", "choices": ch([("1X", h + d), ("X2", d + a), ("12", h + a)])},
-                            {"marketName": "Both teams to score", "choices": ch([("Yes", .52), ("No", .48)])},
-                            {"marketName": "Match goals", "choiceGroup": "2.5", "choices": ch([("Over", .53), ("Under", .47)])},
-                            {"marketName": "Match goals", "choiceGroup": "1.5", "choices": ch([("Over", .76), ("Under", .24)])},
-                            {"marketName": "Corners 2-Way", "choiceGroup": "9.5", "choices": ch([("Over", .5), ("Under", .5)])},
-                            {"marketName": "Cards in match", "choiceGroup": "4.5", "choices": ch([("Over", .45), ("Under", .55)])}]}
+    if path.startswith("/matches"):
+        q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+        d0 = dt.date.fromisoformat(q["dateFrom"]) + dt.timedelta(days=1)
+        out = []
+        for code in ("CL", "PD", "PL"):
+            for k in range(0, 6, 2):
+                t = dt.datetime.combine(d0, dt.time(17 + k, 0)).astimezone(dt.timezone.utc)
+                out.append({"id": _h(f'{code}{k}{d0}') % 10 ** 7, "utcDate": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "TIMED", "matchday": 16,
+                            "competition": {"code": code}, "homeTeam": {"id": _h(DEMO_T[code][k]) % 10 ** 6, "name": DEMO_T[code][k], "shortName": DEMO_T[code][k].replace(" FC", "")},
+                            "awayTeam": {"id": _h(DEMO_T[code][k + 1]) % 10 ** 6, "name": DEMO_T[code][k + 1], "shortName": DEMO_T[code][k + 1].replace(" FC", "")},
+                            "score": {"fullTime": {"home": None, "away": None}}})
+        return {"matches": out}
+    if path.startswith("/competitions/"):
+        code = path.split("/")[2]
+        def rows(kind):
+            r = []
+            for k, n in enumerate(DEMO_T.get(code, [])):
+                s = 1.35 - k * 0.08; pj = 15 if kind == "TOTAL" else 8
+                gf = {"TOTAL": 26 * s, "HOME": 8 * 1.7 * s, "AWAY": 7 * 1.3 * s}[kind]; gc = {"TOTAL": 17 / s, "HOME": 8 * 1.0 / s, "AWAY": 7 * 1.4 / s}[kind]
+                r.append({"position": k + 1, "team": {"id": _h(n) % 10 ** 6, "name": n}, "playedGames": pj, "won": 9 - k, "draw": 3, "lost": k + 2,
+                          "points": 30 - 3 * k, "goalsFor": int(gf), "goalsAgainst": int(gc), "form": "W,W,D,L,W" if k < 3 else "L,D,W,L,D"})
+            return r
+        return {"standings": [{"type": t, "table": rows(t)} for t in ("TOTAL", "HOME", "AWAY")]}
     return None
+def demo_odds(sport):
+    code = next((l[0] for l in LEAGUES if l[3] == sport), None)
+    if code not in DEMO_T: return []
+    rnd = random.Random(sport)
+    out = []
+    for dd in range(0, 3):
+        d0 = dt.date.today() + dt.timedelta(days=dd)
+        for k in range(0, 6, 2):
+            t = dt.datetime.combine(d0, dt.time(17 + k, 0)).astimezone(dt.timezone.utc)
+            h, a = ODDS_NAME(DEMO_T[code][k]), ODDS_NAME(DEMO_T[code][k + 1])
+            ph, pdw = 0.48 - k * 0.04, 0.26
+            books = []
+            for key, title, mg in (("pinnacle", "Pinnacle", 1.03), ("unibet_eu", "Unibet", 1.06), ("williamhill", "William Hill", 1.07), ("betfair_ex_eu", "Betfair", 1.02), ("marathonbet", "Marathon Bet", 1.05)):
+                f = lambda q: round(1 / (q * mg) * rnd.uniform(0.96, 1.05), 2)
+                mks = [{"key": "h2h", "outcomes": [{"name": h, "price": f(ph)}, {"name": a, "price": f(1 - ph - pdw)}, {"name": "Draw", "price": f(pdw)}]}]
+                if CUOTAS_GOLES:
+                    mks.append({"key": "totals", "outcomes": [{"name": "Over", "price": f(.54), "point": 2.5}, {"name": "Under", "price": f(.46), "point": 2.5}]})
+                books.append({"key": key, "title": title, "markets": mks})
+            out.append({"id": f"{sport}-{dd}{k}", "commence_time": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "home_team": h, "away_team": a, "bookmakers": books})
+    return out
 
-def _probar(url):
-    try:
-        if SESSION:
-            r = SESSION.get(url, headers={"Referer": HEADERS["Referer"]}, timeout=20); code, body = r.status_code, r.content
-        else:
-            req = urllib.request.Request(url, headers=HEADERS)
-            try:
-                with urllib.request.urlopen(req, timeout=20) as r: code, body = r.status, r.read()
-            except urllib.error.HTTPError as e: code, body = e.code, e.read()
-        time.sleep(0.4)
-        try: data = json.loads(body.decode("utf-8"))
-        except Exception: data = None
-        return code, data, body[:300].decode("utf-8", "replace")
-    except Exception as e:
-        return "error", None, repr(e)[:300]
-
-def diagnostico(fecha):
-    """Prueba las direcciones de Sofascore que usa la app y devuelve una tabla HTML."""
-    W = BASES[0]; filas = []
-    def t(nombre, path):
-        code, data, txt = _probar(W + path)
-        keys = ", ".join(list(data.keys())[:6]) if isinstance(data, dict) else ""
-        filas.append((nombre, path, code, keys, txt))
-        return data if code == 200 else None
-    t("Partidos del día", f"/sport/football/scheduled-events/{fecha}")
-    t("Partidos del día (página)", f"/sport/football/scheduled-events/{fecha}/page/1")
-    code, data, txt = _probar(BASES[1] + f"/sport/football/scheduled-events/{fecha}")
-    filas.append(("Partidos del día en api.sofascore.com", f"/sport/football/scheduled-events/{fecha}", code, "", txt))
-    seas = t("Temporadas de LaLiga", "/unique-tournament/8/seasons")
-    if seas and seas.get("seasons"):
-        sid = seas["seasons"][0]["id"]
-        nxt = t("Próximos partidos de LaLiga", f"/unique-tournament/8/season/{sid}/events/next/0")
-        lst = t("Últimos partidos de LaLiga", f"/unique-tournament/8/season/{sid}/events/last/0")
-        for kind in ("total", "home", "away"):
-            t(f"Clasificación ({kind})", f"/unique-tournament/8/season/{sid}/standings/{kind}")
-        if nxt and nxt.get("events"):
-            e = nxt["events"][0]
-            t("Un partido", f"/event/{e['id']}")
-            t("Cuotas del partido", f"/event/{e['id']}/odds/1/all")
-            t("Últimos partidos de un equipo", f"/team/{e['homeTeam']['id']}/events/last/0")
-        if lst and lst.get("events"):
-            e = lst["events"][-1]
-            t("Estadísticas de un partido jugado", f"/event/{e['id']}/statistics")
-            lu = t("Alineaciones y datos de jugadores", f"/event/{e['id']}/lineups")
-            t("Tarjetas (incidencias)", f"/event/{e['id']}/incidents")
-            if lu:
-                pl = ((lu.get("home") or {}).get("players") or [{}])[0]
-                filas.append(("Ejemplo de datos de jugador", "", "", ", ".join(sorted((pl.get("statistics") or {}).keys()))[:300], ""))
-    h = ["<!DOCTYPE html><meta charset=utf-8><title>Diagnóstico</title><style>body{font:14px system-ui;margin:20px}td,th{border:1px solid #ccc;padding:6px;vertical-align:top;text-align:left}td.c{font-weight:700}.ok{color:#0a7a3f}.ko{color:#b42318}code{font-size:12px;word-break:break-all}</style>",
-         f"<h2>Diagnóstico de Sofascore</h2><p>Motor: {STATE['motor']} · Python {sys.version.split()[0]} · fecha {fecha}</p><table><tr><th>Qué</th><th>Código</th><th>Campos</th><th>Dirección / respuesta</th></tr>"]
+# ---------------------------------------------------------------- diagnóstico
+def diagnostico():
+    filas = []
+    def fila(q, code, det): filas.append((q, code, det))
+    if DEMO: fila("Modo", "demo", "Sin claves en config.ini: la app usa datos inventados.")
+    if FD_KEY:
+        code, body, _ = _get_json("https://api.football-data.org/v4/competitions/PD", {"X-Auth-Token": FD_KEY})
+        fila("football-data.org (LaLiga)", code, (body or {}).get("name") or (body or {}).get("message", ""))
+    else:
+        fila("football-data.org", "sin clave", "Pon clave_football_data en config.ini.")
+    if ODDS_KEY:
+        code, body, hdr = _get_json("https://api.the-odds-api.com/v4/sports?" + urllib.parse.urlencode({"apiKey": ODDS_KEY}), {})
+        rem = {k.lower(): v for k, v in hdr.items()}.get("x-requests-remaining", "?")
+        n = len([s for s in (body or []) if isinstance(s, dict) and str(s.get("key", "")).startswith("soccer")]) if isinstance(body, list) else 0
+        fila("The Odds API", code, f"{n} competiciones de fútbol disponibles · créditos restantes: {rem}" if code == 200 else str(body)[:200])
+    else:
+        fila("The Odds API", "sin clave", "Pon clave_odds_api en config.ini.")
     esc = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;")
-    for nombre, path, code, keys, txt in filas:
-        cls = "ok" if code == 200 else "ko"
-        h.append(f"<tr><td>{esc(nombre)}</td><td class='c {cls}'>{esc(code)}</td><td>{esc(keys)}</td><td><code>{esc(path)}</code><br><code>{esc(txt[:160]) if code != 200 else ''}</code></td></tr>")
-    h.append("</table><p>Haz una captura de esta página y mándasela a Claude.</p>")
+    h = ["<!DOCTYPE html><meta charset=utf-8><title>Diagnóstico</title><style>body{font:15px system-ui;margin:24px;max-width:900px}td,th{border:1px solid #ccc;padding:8px;text-align:left}.ok{color:#0a7a3f;font-weight:700}.ko{color:#b42318;font-weight:700}</style>",
+         f"<h2>Diagnóstico</h2><p>Python {sys.version.split()[0]} · competiciones: {', '.join(LIGAS)}</p><table><tr><th>Fuente</th><th>Resultado</th><th>Detalle</th></tr>"]
+    for q, code, det in filas:
+        h.append(f"<tr><td>{esc(q)}</td><td class='{'ok' if code == 200 else 'ko'}'>{esc(code)}</td><td>{esc(det)}</td></tr>")
+    h.append("</table><p>Si algo sale en rojo, haz una captura y mándasela a Claude.</p>")
     return "".join(h)
 
 # ---------------------------------------------------------------- servidor web
@@ -774,9 +548,9 @@ class H(BaseHTTPRequestHandler):
                 fecha = q.get("fecha") or dt.date.today().isoformat()
                 return self.send(200, {"fecha": fecha, "partidos": day_fixtures(fecha), "estado": STATE})
             if u.path == "/api/analisis":
-                return self.send(200, {"analisis": analyze(int(q["id"])), "estado": STATE})
+                return self.send(200, {"analisis": analyze(q["id"]), "estado": STATE})
             if u.path == "/api/diagnostico":
-                return self.send(200, diagnostico(q.get("fecha") or dt.date.today().isoformat()).encode("utf-8"), "text/html; charset=utf-8")
+                return self.send(200, diagnostico().encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/limpiar_cache":
                 for fn in os.listdir(CACHE_DIR):
                     if fn.endswith(".json"): os.remove(os.path.join(CACHE_DIR, fn))
@@ -788,19 +562,12 @@ class H(BaseHTTPRequestHandler):
             return self.send(500, {"error": f"Error interno: {e!r}", "estado": STATE})
 
 def main():
-    for fn in os.listdir(CACHE_DIR):   # borra errores guardados por versiones anteriores
-        fp = os.path.join(CACHE_DIR, fn)
-        try:
-            if os.path.getsize(fp) <= 4: os.remove(fp)
-        except OSError:
-            pass
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     url = f"http://localhost:{PORT}"
     print("=" * 62)
     print(" Picks Fútbol en marcha:", url)
-    print(" Modo DEMOSTRACIÓN (datos inventados)" if DEMO else " Datos: Sofascore (" + STATE["motor"] + ")")
-    if not DEMO and not SESSION:
-        print(" Aviso: curl_cffi no está instalado; Sofascore podría bloquear las consultas.")
+    if DEMO: print(" Modo DEMOSTRACIÓN (datos inventados): pon tus claves en config.ini")
+    else: print(" Partidos:", "football-data.org" if FD_KEY else "sin clave", "· Cuotas:", "The Odds API" if ODDS_KEY else "sin clave")
     print(" Deja esta ventana abierta mientras uses la app. Ciérrala para salir.")
     print("=" * 62)
     if "--no-browser" not in sys.argv:

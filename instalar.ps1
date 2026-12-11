@@ -1,5 +1,5 @@
 ﻿# Instalador de Picks Fútbol para Windows
-# Instala Python (si falta), el complemento curl_cffi, descarga la app y crea un acceso directo.
+# Instala Python (si falta), descarga la app, guarda tus claves gratuitas y crea un acceso directo.
 $ErrorActionPreference = 'Continue'   # los avisos de pip/python por stderr no deben cortar el script
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -76,19 +76,15 @@ try {
         Ok ("Python instalado: " + (Py --version))
     }
 
-    # 2) Complemento curl_cffi ----------------------------------------------
-    Paso 2 'Complemento curl_cffi (evita bloqueos de Sofascore)'
-    Py -m pip install --user --upgrade --disable-pip-version-check --quiet curl_cffi
-    if ($LASTEXITCODE -ne 0) { Py -m ensurepip --user | Out-Null; Py -m pip install --user --disable-pip-version-check --quiet curl_cffi }
-    Py -c "import curl_cffi" 2>$null
-    if ($LASTEXITCODE -eq 0) { Ok 'curl_cffi instalado' } else { Aviso 'No se pudo instalar curl_cffi. La app funcionará, pero Sofascore podría bloquearla.' }
-
-    # 3) La app -------------------------------------------------------------
-    Paso 3 'Descargando la app desde GitHub'
+    # 2) La app -------------------------------------------------------------
+    Paso 2 'Descargando la app desde GitHub'
     $aqui = $PSScriptRoot
-    $config_guardada = $null
-    if (Test-Path (Join-Path $Destino 'config.ini')) {
-        $config_guardada = Get-Content (Join-Path $Destino 'config.ini') -Raw -Encoding UTF8
+    $cfgPath = Join-Path $Destino 'config.ini'
+    $claves = @{}
+    if (Test-Path $cfgPath) {           # conserva tus claves de una instalación anterior
+        foreach ($l in (Get-Content $cfgPath -Encoding UTF8)) {
+            if ($l -match '^\s*(clave_football_data|clave_odds_api)\s*=\s*(\S+)\s*$') { $claves[$Matches[1]] = $Matches[2] }
+        }
     }
     $zip = Join-Path $env:TEMP 'picksfutbol.zip'
     $tmpdir = Join-Path $env:TEMP 'picksfutbol_tmp'
@@ -99,6 +95,7 @@ try {
         $src = Get-ChildItem $tmpdir -Directory | Select-Object -First 1
         New-Item -ItemType Directory -Force -Path $Destino | Out-Null
         if (Test-Path (Join-Path $Destino 'web')) { Remove-Item (Join-Path $Destino 'web') -Recurse -Force }
+        if (Test-Path (Join-Path $Destino 'cache')) { Remove-Item (Join-Path $Destino 'cache') -Recurse -Force }
         Copy-Item -Path (Join-Path $src.FullName '*') -Destination $Destino -Recurse -Force -ErrorAction Stop
         Ok "App descargada en $Destino"
     } catch {
@@ -108,9 +105,29 @@ try {
             if ($aqui -ne $Destino) { Copy-Item -Path (Join-Path $aqui '*') -Destination $Destino -Recurse -Force -ErrorAction Stop }
         } else { throw "No he podido descargar la app de GitHub: $($_.Exception.Message)" }
     }
-    if ($config_guardada) {
-        Set-Content -Path (Join-Path $Destino 'config.ini') -Value $config_guardada -Encoding UTF8 -NoNewline
-        Ok 'Se ha conservado tu config.ini anterior'
+
+    # 3) Claves gratuitas ----------------------------------------------------
+    Paso 3 'Claves gratuitas de datos'
+    function Poner-Clave($nombre, $valor) {
+        $txt = Get-Content $cfgPath -Raw -Encoding UTF8
+        $txt = [regex]::Replace($txt, "(?m)^\s*$nombre\s*=.*$", "$nombre = $valor")
+        [IO.File]::WriteAllText($cfgPath, $txt, (New-Object System.Text.UTF8Encoding $false))
+    }
+    foreach ($k in $claves.Keys) { Poner-Clave $k $claves[$k] }
+    $pedir = @(
+        @{k = 'clave_football_data'; t = 'football-data.org (partidos y clasificaciones)'; u = 'https://www.football-data.org/client/register'},
+        @{k = 'clave_odds_api'; t = 'The Odds API (cuotas de las casas)'; u = 'https://the-odds-api.com/#get-access'}
+    )
+    foreach ($c in $pedir) {
+        if ($claves[$c.k]) { Ok "Ya tienes la clave de $($c.t)"; continue }
+        Write-Host ""
+        Write-Host "    Clave de $($c.t)" -ForegroundColor White
+        Write-Host "    Es gratis: te registras con tu email y te la mandan al momento."
+        $r = Read-Host '    ¿Abro la página de registro en el navegador? (S/N)'
+        if ($r -match '^[sSyY]') { Start-Process $c.u }
+        $v = Read-Host '    Pega aquí la clave (o pulsa Enter para dejarlo para luego)'
+        $v = "$v".Trim()
+        if ($v) { Poner-Clave $c.k $v; Ok 'Clave guardada' } else { Aviso 'Sin clave: puedes ponerla más tarde en config.ini' }
     }
 
     # 4) Acceso directo -------------------------------------------------------

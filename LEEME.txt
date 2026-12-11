@@ -1,51 +1,48 @@
-PICKS FÚTBOL · cómo ponerlo en marcha en Windows (gratis, sin claves)
-=====================================================================
+PICKS FÚTBOL · instrucciones (gratis)
+=====================================
 
-1. INSTALACIÓN AUTOMÁTICA (recomendado)
-   - Haz doble clic en "Instalar Picks Futbol.bat".
-   - Instala Python si no lo tienes, el complemento curl_cffi, descarga la última versión
-     de la app en C:\Users\<tu usuario>\PicksFutbol y pone el icono "Picks Futbol" en el escritorio.
-   - Para actualizar la app más adelante, vuelve a ejecutarlo: conserva tu config.ini.
+QUÉ USA
+  - football-data.org: partidos, resultados y clasificaciones de Champions, LaLiga, Premier,
+    Serie A, Bundesliga, Ligue 1, Portugal, Holanda, Championship y Brasil. Gratis con clave.
+  - The Odds API: cuotas de muchas casas a la vez, también de Europa League, Conference,
+    LaLiga Hypermotion y Copa del Rey. Gratis con clave: 500 créditos al mes.
+  Las dos son fuentes oficiales que permiten este uso.
 
-   Instalación a mano (si la automática falla):
-   - Entra en https://www.python.org/downloads/, descarga la última versión y al instalar
-     MARCA la casilla "Add python.exe to PATH".
+1. INSTALAR
+   - Doble clic en "Instalar Picks Futbol.bat".
+   - Instala Python si falta, descarga la app en C:\Users\<tu usuario>\PicksFutbol,
+     te pide las dos claves (puede abrirte las páginas de registro) y crea el icono
+     "Picks Futbol" en el escritorio.
+   - Para actualizar la app, vuelve a ejecutarlo: conserva tus claves.
+   - Si Windows avisa de "Windows protegió su PC", pulsa "Más información" y
+     "Ejecutar de todas formas".
 
-2. ÁBRELO
-   - Doble clic en el icono "Picks Futbol" del escritorio (o en "Abrir Picks Futbol.bat").
-   - La primera vez instala solo un complemento (curl_cffi) que evita que Sofascore bloquee la app.
-   - Se abre una ventana negra (déjala abierta) y el navegador con la app.
-   - Si Windows avisa de "Windows protegió su PC", pulsa "Más información" y "Ejecutar de todas formas".
+2. CONSEGUIR LAS CLAVES (gratis, 1 minuto cada una)
+   - football-data.org: https://www.football-data.org/client/register  -> te llega por email.
+   - The Odds API: https://the-odds-api.com/#get-access  -> elige el plan Starter (FREE).
+   - Si no las pusiste al instalar, abre config.ini con el Bloc de notas y pégalas en
+     clave_football_data = ...  y  clave_odds_api = ...  Luego cierra y abre la app.
+   - Sin ninguna clave la app funciona en modo demostración (datos inventados).
 
-3. CÓMO USARLO
-   - Elige el día arriba. Salen los partidos de tus competiciones (Champions, Europa League,
-     Conference, LaLiga, Premier, etc.). Cámbialas en config.ini, línea "ligas".
-   - Pulsa un partido para analizarlo, o "Analizar todos". La primera vez cada partido tarda
-     unos 15-20 segundos porque lee los últimos partidos de cada equipo; luego queda guardado
-     en la carpeta "cache".
-   - Pestañas del partido:
-       Picks         los mejores mercados con valor y los más probables
-       Mercados      1X2, goles, ambos marcan, córners, tarjetas, faltas, tiros, goleadores
-       Jugadores     prob. de marcar, tiros a puerta, tiros, faltas hechas y recibidas, amarilla
-       Estadísticas  córners, tarjetas, faltas, tiros a puerta y xG esperados
-       Marcadores    probabilidad de cada resultado
-   - "Valor" positivo (en verde) = la cuota paga más de lo que debería según el modelo.
-     Las cuotas vienen de Sofascore cuando las tiene; escribe las de tu casa si son distintas.
-   - Abajo puedes generar combinadas automáticas o montarlas a mano.
+3. USARLA
+   - Elige el día con las flechas. Pulsa un partido o "Analizar todos".
+   - La app calcula la probabilidad de cada mercado (1X2, doble oportunidad, goles, ambos
+     marcan...) mezclando su modelo con el consenso de las casas sin margen.
+   - "Mejor cuota" es la más alta entre las casas comparadas, con el nombre de la casa.
+     "Valor" positivo (amarillo) = esa cuota paga más de lo que debería.
+   - Abajo a la derecha: combinadas automáticas, también por cuota objetivo (por ejemplo 5).
 
-4. SI SOFASCORE BLOQUEA (error 403)
-   - Espera unos minutos y vuelve a intentarlo.
-   - En config.ini sube "pausa_entre_consultas" a 1.
-   - Si sigue, abre una ventana de comandos y ejecuta:  py -m pip install --upgrade curl_cffi
-   - Sofascore no tiene una API oficial: la app usa la misma que su web. Úsala con calma y
-     para uso personal; si cambian su web, avísame y se adapta.
+4. CRÉDITOS DE THE ODDS API (500 al mes)
+   - Cada competición con partidos ese día gasta 1 crédito, y las cuotas se guardan 12 horas.
+     Mirando un día completo cada mañana gastas unos 6-12 créditos: te sobra para el mes.
+   - Arriba ves los créditos que te quedan.
+   - config.ini: "cuotas_goles = si" añade cuotas de más/menos goles (gasta el doble).
 
-5. AJUSTES (config.ini, ábrelo con el Bloc de notas)
-   - ligas: competiciones (IDs de Sofascore). Vacío = todos los partidos del mundo.
-   - peso_mercado: 0 = solo el modelo, 1 = solo las cuotas. Recomendado 0.5.
-   - partidos_recientes: partidos usados para estadísticas y jugadores (6 por defecto).
-   - modo = demo para ver la app con datos inventados sin internet.
+5. QUÉ NO TIENE LA VERSIÓN GRATUITA
+   - Datos por jugador (tiros, faltas, tarjetas) ni córners: ninguna fuente oficial gratuita
+     los da. Para eso haría falta API-Football Pro (de pago).
 
-Límites honestos: el modelo no conoce lesiones de última hora ni motivación, y los mercados
-de jugador dependen de que juegue los minutos habituales (las alineaciones oficiales se cargan
-~1 hora antes). Ningún modelo garantiza ganancias. Apuesta solo lo que puedas perder.
+6. SI ALGO FALLA
+   - Abre http://localhost:8765/api/diagnostico y manda una captura a Claude.
+
+Ningún modelo garantiza ganancias. Apuesta solo lo que puedas perder.
