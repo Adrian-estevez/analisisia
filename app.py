@@ -5,7 +5,7 @@ Picks Fútbol: analizador local de partidos con fuentes gratuitas y oficiales.
   · The Odds API       -> cuotas de muchas casas a la vez (clave gratis, 500 créditos al mes)
 Solo usa la librería estándar de Python 3.9+. Se abre en http://localhost:8765
 """
-import configparser, datetime as dt, difflib, hashlib, json, math, os, random, sys, threading, time, unicodedata, zlib
+import configparser, csv, datetime as dt, difflib, hashlib, io, json, math, os, random, sys, threading, time, unicodedata, zlib
 import urllib.parse, urllib.request, urllib.error, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -129,7 +129,10 @@ STOP = {"fc", "cf", "ac", "afc", "sc", "cd", "ud", "sd", "rcd", "club", "de", "d
 ALIAS = {"internazionale": "inter", "manchester united": "man united", "manchester city": "man city", "wolverhampton wanderers": "wolves",
          "tottenham hotspur": "tottenham", "paris saint germain": "psg", "bayern munchen": "bayern munich", "atletico madrid": "atletico",
          "club atletico de madrid": "atletico", "athletic club": "athletic bilbao", "borussia monchengladbach": "gladbach",
-         "nottingham forest": "nottm forest", "brighton hove albion": "brighton", "sporting clube de portugal": "sporting"}
+         "nottingham forest": "nottm forest", "brighton hove albion": "brighton", "sporting clube de portugal": "sporting",
+         "ath madrid": "atletico", "ath bilbao": "athletic bilbao", "paris sg": "psg", "m gladbach": "gladbach", "nott m forest": "nottm forest",
+         "espanol": "espanyol", "sp lisbon": "sporting", "sporting lisbon": "sporting", "fc porto": "porto", "ein frankfurt": "frankfurt",
+         "eintracht frankfurt": "frankfurt", "olympique lyonnais": "lyon", "olympique de marseille": "marseille", "olympique marseille": "marseille", "fc koln": "koln", "fc cologne": "koln", "leverkusen": "bayer leverkusen", "bayer bayer leverkusen": "bayer leverkusen"}
 def norm(name):
     s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
     s = "".join(ch if ch.isalnum() else " " for ch in s)
@@ -172,7 +175,7 @@ def nb_at_least(mu, k, r):
         acc += term
     return max(0.0, 1 - acc)
 
-DISP = {"corners": 14, "yellow": 9, "fouls": 25, "sot": 14}
+DISP = {"corners": 14, "yellow": 9, "fouls": 25, "sot": 14, "shots": 18}
 
 def score_matrix(lh, la, rho=-0.06, n=10):
     ph, pa = pois(lh, n), pois(la, n)
@@ -292,6 +295,84 @@ def day_fixtures(fecha):
     out.sort(key=lambda x: (orden.get(x["liga_id"], 99), x["inicio"]))
     return out
 
+# ---------------------------------------------------------------- estadísticas de partido (football-data.co.uk, CSV gratuitos)
+DIV = {"PD": "SP1", "SD": "SP2", "PL": "E0", "ELC": "E1", "SA": "I1", "BL1": "D1", "FL1": "F1", "PPL": "P1", "DED": "N1"}
+DIV_FD = {v: LG[k][2] for k, v in DIV.items() if LG[k][2]}
+ALL_DIVS = ["SP1", "E0", "I1", "D1", "F1", "P1", "N1", "SP2", "E1", "B1", "T1", "SC0", "G1"]
+N_RECIENTES = int(C("partidos_recientes", "8"))
+
+def season_code(d=None):
+    d = d or dt.date.today()
+    y = d.year if d.month >= 7 else d.year - 1
+    return f"{y % 100:02d}{(y + 1) % 100:02d}"
+
+def load_div(div):
+    """Partidos jugados de una liga esta temporada, con tiros, córners, faltas y tarjetas."""
+    def load():
+        if DEMO: return demo_csv(div)
+        for sc in (season_code(), season_code(dt.date.today() - dt.timedelta(days=200))):
+            url = f"https://www.football-data.co.uk/mmz4281/{sc}/{div}.csv"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "PicksFutbol/1.0"})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    raw = r.read().decode("utf-8-sig", "replace")
+            except Exception:
+                continue
+            rows = []
+            for row in csv.DictReader(io.StringIO(raw)):
+                if not row.get("HomeTeam") or not row.get("FTHG"): continue
+                rows.append({k: row.get(k, "") for k in ("Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "HS", "AS", "HST", "AST", "HF", "AF", "HC", "AC", "HY", "AY", "HR", "AR")})
+            if rows: return rows
+        return []
+    return cached(f"csv/{div}/{season_code()}", 12 * 3600, load)
+
+def _date(s):
+    for f in ("%d/%m/%Y", "%d/%m/%y"):
+        try: return dt.datetime.strptime(s, f).date()
+        except Exception: pass
+    return dt.date.min
+
+def team_recent(name, divs):
+    """Medias de los últimos partidos de un equipo, buscándolo en las ligas indicadas."""
+    best, bdiv, bname = 0, None, None
+    for div in divs:
+        try: rows = load_div(div)
+        except Exception: continue
+        for t in {r["HomeTeam"] for r in rows}:
+            sc = same_team(name, t)
+            if sc > best: best, bdiv, bname = sc, div, t
+        if best >= 0.95: break
+    if best < 0.75: return None
+    ms = [r for r in load_div(bdiv) if bname in (r["HomeTeam"], r["AwayTeam"])]
+    ms.sort(key=lambda r: _date(r["Date"]))
+    ms = ms[-N_RECIENTES:]
+    f = lambda v: float(v) if str(v).strip() not in ("", "NA") else None
+    keys = {"corners": ("HC", "AC"), "fouls": ("HF", "AF"), "sot": ("HST", "AST"), "shots": ("HS", "AS"), "goals": ("FTHG", "FTAG")}
+    agg = {k: [0.0, 0.0, 0] for k in list(keys) + ["yellow"]}
+    for r in ms:
+        home = r["HomeTeam"] == bname
+        for k, (h, a) in keys.items():
+            vh, va = f(r[h]), f(r[a])
+            if vh is None or va is None: continue
+            mine, opp = (vh, va) if home else (va, vh)
+            agg[k][0] += mine; agg[k][1] += opp; agg[k][2] += 1
+        yh, ya, rh, ra = f(r["HY"]), f(r["AY"]), f(r["HR"]) or 0, f(r["AR"]) or 0
+        if yh is not None and ya is not None:
+            mine, opp = (yh + rh, ya + ra) if home else (ya + ra, yh + rh)
+            agg["yellow"][0] += mine; agg["yellow"][1] += opp; agg["yellow"][2] += 1
+    out = {"n": len(ms), "div": bdiv, "nombre_csv": bname}
+    for k, (a, b, n) in agg.items():
+        if n: out[k] = {"favor": a / n, "contra": b / n}
+    return out if "corners" in out else None
+
+def scorers(fdc):
+    if not fdc or not (FD_KEY or DEMO): return []
+    try:
+        d = fd(f"/competitions/{fdc}/scorers?limit=60", 12 * 3600)
+    except ApiError:
+        return []
+    return (d or {}).get("scorers", [])
+
 # ---------------------------------------------------------------- análisis
 def market(id_, grupo, nombre, p, cuota=None, ok=True, casa=None):
     p = max(min(p, 0.999), 0.001)
@@ -371,6 +452,11 @@ def market_odds(ev):
     if ov: res["over25"] = sum(ov) / len(ov)
     return res
 
+def _more(a, b):
+    """P(X > Y) con X, Y independientes de Poisson (quién saca más córners)."""
+    pa, pb = pois(a, 30), pois(b, 30)
+    return sum(pa[i] * sum(pb[:i]) for i in range(31))
+
 def analyze(fid):
     f = FIXTURES.get(fid)
     if not f: raise ApiError("Vuelve a cargar la lista de partidos y elige el partido otra vez.")
@@ -435,6 +521,70 @@ def analyze(fid):
            market("H15", "Goles", f"{hn} más de 1,5 goles", S(lambda i, j: i > 1)), market("A15", "Goles", f"{an} más de 1,5 goles", S(lambda i, j: j > 1)),
            market("HW0", "Resultado", f"{hn} gana sin recibir gol", S(lambda i, j: i > j and j == 0)),
            market("AW0", "Resultado", f"{an} gana sin recibir gol", S(lambda i, j: j > i and i == 0))]
+    # córners, tarjetas, faltas y tiros (por equipo)
+    divs = ([DIV[code]] if code in DIV else []) + [d for d in ALL_DIVS if d != DIV.get(code)]
+    rs_h, rs_a = team_recent(hn, divs), team_recent(an, divs)
+    if (not rs_h or not rs_a) and m:
+        rs_h = rs_h or team_recent(m["homeTeam"].get("name", ""), divs)
+        rs_a = rs_a or team_recent(m["awayTeam"].get("name", ""), divs)
+    stats_out = {}
+    if rs_h and rs_a:
+        specs = [("corners", "Córners", (7.5, 8.5, 9.5, 10.5, 11.5), (3.5, 4.5, 5.5)),
+                 ("yellow", "Tarjetas", (2.5, 3.5, 4.5, 5.5, 6.5), (1.5, 2.5)),
+                 ("fouls", "Faltas", (19.5, 21.5, 23.5, 25.5), (9.5, 11.5)),
+                 ("sot", "Tiros a puerta", (6.5, 7.5, 8.5, 9.5, 10.5), (3.5, 4.5, 5.5)),
+                 ("shots", "Tiros", (20.5, 22.5, 24.5, 26.5), (10.5, 12.5, 14.5))]
+        for k, label, lines, tlines in specs:
+            if k not in rs_h or k not in rs_a: continue
+            eh = (rs_h[k]["favor"] + rs_a[k]["contra"]) / 2
+            ea = (rs_a[k]["favor"] + rs_h[k]["contra"]) / 2
+            if k in ("sot", "shots"):             # más ataque esperado, más tiros
+                gh, ga = rs_h.get("goals"), rs_a.get("goals")
+                if gh and ga:
+                    eh *= min(max(lh / max((gh["favor"] + ga["contra"]) / 2, 0.4), 0.75), 1.35)
+                    ea *= min(max(la / max((ga["favor"] + gh["contra"]) / 2, 0.4), 0.75), 1.35)
+            tot = eh + ea
+            stats_out[k] = {"local": round(eh, 2), "visitante": round(ea, 2), "total": round(tot, 2)}
+            lab = label.lower()
+            for g in lines:
+                po = nb_at_least(tot, int(g) + 1, DISP[k]); s = str(g).replace(".", ",")
+                mk.append(market(f"{k}O{g}", label, f"Más de {s} {lab}", po))
+                mk.append(market(f"{k}U{g}", label, f"Menos de {s} {lab}", 1 - po))
+            for side, e, nm in (("H", eh, hn), ("A", ea, an)):
+                for g in tlines:
+                    s = str(g).replace(".", ",")
+                    mk.append(market(f"{k}{side}{g}", label, f"{nm}: más de {s} {lab}", nb_at_least(e, int(g) + 1, DISP[k] / 2)))
+            if k == "corners":
+                mk.append(market("cornH", label, f"Más córners: {hn}", _more(eh, ea)))
+                mk.append(market("cornA", label, f"Más córners: {an}", _more(ea, eh)))
+        stats_out["muestra"] = {"local": rs_h["n"], "visitante": rs_a["n"]}
+    else:
+        notas.append("Sin estadísticas de córners, tarjetas y tiros para algún equipo (football-data.co.uk cubre las ligas nacionales principales).")
+
+    # goleadores
+    jug = []
+    for side, team_fd, rs, lam_t, nm in (("local", (m or {}).get("homeTeam"), rs_h, lh, hn), ("visitante", (m or {}).get("awayTeam"), rs_a, la, an)):
+        fdc_t = fdc if fdc and code in DIV else (DIV_FD.get(rs["div"]) if rs else None)
+        lst = scorers(fdc_t)
+        avg_gf = rs["goals"]["favor"] if rs and rs.get("goals") else None
+        ctx = min(max(lam_t / avg_gf, 0.6), 1.6) if avg_gf else 1.0
+        for sc_ in lst:
+            t = sc_.get("team") or {}
+            if team_fd and fdc_t == fdc and t.get("id") != team_fd.get("id"): continue
+            if not (team_fd and fdc_t == fdc) and same_team(t.get("name", ""), nm) < 0.75 and same_team(t.get("shortName") or "", nm) < 0.75: continue
+            pj, gl = sc_.get("playedMatches") or 0, sc_.get("goals") or 0
+            if pj < 2 or gl < 1: continue
+            r = gl / pj * ctx
+            jug.append({"equipo": side, "nombre": (sc_.get("player") or {}).get("name", ""), "posicion": (sc_.get("player") or {}).get("position") or "",
+                        "pj": pj, "goles": gl, "asistencias": sc_.get("assists") or 0, "penaltis": sc_.get("penalties") or 0,
+                        "min_esperados": 90, "titular": False, "muestra": pj,
+                        "por90": {"goles": round(gl / pj, 2)},
+                        "p": {"gol": round(p_at_least(r, 1), 4), "gol2": round(p_at_least(r, 2), 4)}})
+    jug.sort(key=lambda j: -j["p"]["gol"])
+    for j in jug:
+        mk.append(market(f"G-{j['nombre']}", "Goleador", f"{j['nombre']} marca", j["p"]["gol"], None, j["pj"] >= 4))
+        mk.append(market(f"G2-{j['nombre']}", "Goleador", f"{j['nombre']} marca 2 o más", j["p"]["gol2"], None, False))
+
     sc = sorted(((i, j, M[i][j]) for i in range(N + 1) for j in range(N + 1)), key=lambda t: -t[2])[:5]
     return {"id": fid, "liga": it["liga"], "pais": "", "ronda": it.get("ronda", ""), "inicio": it["inicio"], "estado": it["estado"],
             "local": hn, "visitante": an, "tabla": tabla,
@@ -446,7 +596,7 @@ def analyze(fid):
             "final_1x2": [round(H, 4), round(X, 4), round(A, 4)],
             "marcadores": [[i, j, round(v, 4)] for i, j, v in sc],
             "matriz": [[round(M[i][j], 4) for j in range(6)] for i in range(6)],
-            "estadisticas": {}, "jugadores": [], "mercados": mk, "notas": notas, "con_cuotas": bool(mo["cons"])}
+            "estadisticas": stats_out, "jugadores": jug, "mercados": mk, "notas": notas, "con_cuotas": bool(mo["cons"])}
 
 # ---------------------------------------------------------------- modo demostración (imita los formatos reales)
 _h = lambda x: zlib.crc32(str(x).encode())
@@ -470,6 +620,8 @@ def demo_fd(path):
                             "awayTeam": {"id": _h(DEMO_T[code][k + 1]) % 10 ** 6, "name": DEMO_T[code][k + 1], "shortName": DEMO_T[code][k + 1].replace(" FC", "")},
                             "score": {"fullTime": {"home": None, "away": None}}})
         return {"matches": out}
+    if path.startswith("/competitions/") and "/scorers" in path:
+        return demo_scorers(path.split("/")[2])
     if path.startswith("/competitions/"):
         code = path.split("/")[2]
         def rows(kind):
@@ -482,6 +634,36 @@ def demo_fd(path):
             return r
         return {"standings": [{"type": t, "table": rows(t)} for t in ("TOTAL", "HOME", "AWAY")]}
     return None
+def demo_csv(div):
+    code = next((k for k, v in DIV.items() if v == div), None)
+    names = [n.replace(" FC", "").replace("Club Atlético de Madrid", "Ath Madrid").replace("Real Betis Balompié", "Betis") for n in DEMO_T.get(code, [])]
+    if div == "SP1": names += ["Real Madrid"]
+    if div == "E0": names += ["Liverpool", "Arsenal"]
+    if div == "D1": names += ["Bayern Munich", "Leverkusen"]
+    if div == "I1": names += ["Inter", "Milan", "Fiorentina"]
+    if div == "F1": names += ["Paris SG", "Lyon", "Lens"]
+    if div == "P1": names += ["Benfica"]
+    if not names: return []
+    rnd = random.Random(div); rows = []
+    for w in range(12):
+        d = dt.date.today() - dt.timedelta(days=7 * (w + 1))
+        order = names[:]; rnd.shuffle(order)
+        for i in range(0, len(order) - 1, 2):
+            g = lambda m, sd: str(max(0, round(rnd.gauss(m, sd))))
+            rows.append({"Date": d.strftime("%d/%m/%Y"), "HomeTeam": order[i], "AwayTeam": order[i + 1], "FTHG": g(1.5, 1), "FTAG": g(1.1, 1),
+                         "HS": g(13, 3.5), "AS": g(10.5, 3.5), "HST": g(4.8, 1.8), "AST": g(3.9, 1.8), "HF": g(11.5, 3), "AF": g(12, 3),
+                         "HC": g(5.4, 2), "AC": g(4.4, 2), "HY": g(2, 1.1), "AY": g(2.3, 1.1), "HR": "0", "AR": "0"})
+    return rows
+
+DEMO_SCORERS = {"PD": [("Robert Lewandowski", "FC Barcelona"), ("Lamine Yamal", "FC Barcelona"), ("Julián Álvarez", "Club Atlético de Madrid"), ("Isaac Romero", "Sevilla FC"), ("Ayoze Pérez", "Villarreal CF"), ("Oihan Sancet", "Athletic Club")],
+                "PL": [("Erling Haaland", "Manchester City FC"), ("Bukayo Saka", "Arsenal FC"), ("Cole Palmer", "Chelsea FC"), ("Alexander Isak", "Newcastle United FC"), ("Ollie Watkins", "Aston Villa FC")]}
+def demo_scorers(code):
+    rnd = random.Random("sc" + code); out = []
+    for name, team in DEMO_SCORERS.get(code, []):
+        pj = rnd.randint(10, 15)
+        out.append({"player": {"name": name, "position": "Offence"}, "team": {"id": _h(team) % 10 ** 6, "name": team}, "playedMatches": pj, "goals": rnd.randint(3, 13), "assists": rnd.randint(0, 6), "penalties": rnd.randint(0, 3)})
+    return {"scorers": out}
+
 def demo_odds(sport):
     code = next((l[0] for l in LEAGUES if l[3] == sport), None)
     if code not in DEMO_T: return []

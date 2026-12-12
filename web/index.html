@@ -146,7 +146,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
 .sub{display:block;font-size:12px;color:var(--mute);font-weight:400}
 .pt td:first-child{min-width:180px}.pt td,.pt th{padding:8px 10px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0;border:1px solid var(--line);border-radius:6px;overflow:hidden;margin-top:12px}
-.stats div{padding:14px 16px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0}
+.stats>div{padding:14px 16px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0}
 .stats .x{font-size:30px;color:var(--ink);margin:6px 0}
 .heat{display:grid;grid-template-columns:24px repeat(6,minmax(0,1fr));gap:3px;font-size:12px;max-width:460px;margin-top:10px}
 .heat div{aspect-ratio:1.6;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;border-radius:3px}
@@ -155,7 +155,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
 .welcome p{margin:0 0 10px;color:var(--mute);font-size:16px}
 </style>
 <section class="analysis" id="det" aria-live="polite">
-  <div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas para encontrar la que mejor paga.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>
+  <div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas. También córners, tarjetas, faltas, tiros y goleadores.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>
 </section>
 
 <style>
@@ -199,6 +199,7 @@ th.s{cursor:pointer}th.s:hover,th.s.on{color:var(--ink)}
   <div class="seg" role="tablist">
     <button type="button" role="tab" data-bt="valor" aria-selected="true">Con valor</button>
     <button type="button" role="tab" data-bt="seguro" aria-selected="false">Más seguros</button>
+    <button type="button" role="tab" data-bt="jug" aria-selected="false">Goleadores</button>
   </div>
   <div class="best" id="best"></div>
 
@@ -253,7 +254,7 @@ const evTxt=ev=>ev==null?'':(ev>0?`<span class="val">+${pct(ev)}</span>`:`<span 
 async function loadDay(){$('list').innerHTML='<p class="empty">Cargando partidos…</p>';fx=[];AN={};sel=null;welcome();best();
   try{const j=await get('/api/partidos?fecha='+$('fecha').value);fx=j.partidos;list()}
   catch(e){$('list').innerHTML=`<div class="alert">No se pudieron cargar los partidos. ${esc(e.message)}<br><a href="/api/diagnostico?fecha=${$('fecha').value}" target="_blank" rel="noopener">Abrir diagnóstico</a> y mandar una captura a Claude.</div>`}}
-function welcome(){$('det').innerHTML=`<div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas para encontrar la que mejor paga.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>`}
+function welcome(){$('det').innerHTML=`<div class="welcome"><h1 class="x">Elige un partido</h1><p>Cada análisis calcula los goles esperados, la probabilidad de cada mercado y compara las cuotas de muchas casas. También córners, tarjetas, faltas, tiros y goleadores.</p><p>Pulsa “Analizar todos” para llenar el boleto con los mejores picks del día.</p></div>`}
 function list(){const q=$('q').value.trim().toLowerCase(),F=fx.filter(f=>!q||(f.local+f.visitante+f.liga).toLowerCase().includes(q));
   $('cnt').textContent=fx.length?`${Object.keys(AN).length} de ${fx.length} analizados`:'';
   let h='',lg='';for(const f of F){if(f.liga!==lg){lg=f.liga;h+=`<div class="lg">${esc(f.liga)}<span>${f.pais&&!/world|europe/i.test(f.pais)?esc(f.pais):''}</span></div>`}
@@ -271,7 +272,7 @@ async function open(id){sel=id;list();if(!AN[id]){$('det').innerHTML='<div class
 
 function picksOf(a,kind){const ms=a.mercados.filter(m=>m.pick);
   if(kind==='valor')return ms.map(m=>({m,ev:evOf(a.id,m)})).filter(x=>x.ev!=null&&x.ev>0.03&&x.m.p>=0.3).sort((x,y)=>y.ev-x.ev);
-  if(kind==='jug')return ms.filter(m=>m.grupo==='Jugador'||m.grupo==='Goleador').filter(m=>m.p>=0.5&&m.p<=0.9).map(m=>({m,ev:evOf(a.id,m)})).sort((x,y)=>y.m.p-x.m.p);
+  if(kind==='jug')return ms.filter(m=>m.grupo==='Jugador'||m.grupo==='Goleador').filter(m=>m.p>=0.3&&m.p<=0.9).map(m=>({m,ev:evOf(a.id,m)})).sort((x,y)=>y.m.p-x.m.p);
   return ms.filter(m=>m.p>=0.6&&m.p<=0.88&&m.grupo!=='Jugador'&&m.grupo!=='Goleador').map(m=>({m,ev:evOf(a.id,m)})).sort((x,y)=>y.m.p-x.m.p)}
 function best(){const all=[];for(const a of Object.values(AN))for(const x of picksOf(a,tabB).slice(0,tabB==='valor'?3:2))all.push({a,...x});
   all.sort((x,y)=>tabB==='valor'?y.ev-x.ev:y.m.p-x.m.p);const top=all.slice(0,12);
@@ -281,7 +282,7 @@ function best(){const all=[];for(const a of Object.values(AN))for(const x of pic
 
 function detail(){const a=AN[sel];if(!a)return;const t=a.tabla||{},tb=x=>x?`${x.puesto}º con ${x.puntos} puntos (${esc(x.forma)})`:'';
   const bar=(p,lab,big)=>p?`<span class="lab${big?' f':''}">${lab}</span><div class="bar${big?' big':''}"><div class="h" style="width:${p[0]*100}%">${p[0]>.12?pct(p[0]):''}</div><div class="d" style="width:${p[1]*100}%">${p[1]>.12?pct(p[1]):''}</div><div class="a" style="width:${p[2]*100}%">${p[2]>.12?pct(p[2]):''}</div></div>`:'';
-  const tabs=[['picks','Picks'],['mercados','Mercados'],...(a.jugadores.length?[['jugadores','Jugadores']]:[]),...(a.estadisticas&&a.estadisticas.corners?[['stats','Estadísticas']]:[]),['marcadores','Marcadores']];
+  const tabs=[['picks','Picks'],['mercados','Mercados'],...(a.jugadores.length?[['jugadores','Goleadores']]:[]),...(a.estadisticas&&a.estadisticas.corners?[['stats','Estadísticas']]:[]),['marcadores','Marcadores']];
   if(!tabs.some(x=>x[0]===tabD))tabD='picks';
   $('det').innerHTML=`<div class="meta"><span>${esc(a.liga)}</span>${a.ronda?`<span>${esc(a.ronda)}</span>`:''}<span>${fL.format(new Date(a.inicio))}, ${fT.format(new Date(a.inicio))}</span>${a.casas?`<span>Cuotas de ${a.casas} casas, consenso: ${esc(a.consenso)}</span>`:''}${a.margen_casa!=null?`<span>Margen típico ${pct(a.margen_casa)}</span>`:''}</div>
   <div class="board"><div class="x team">${esc(a.local)}<small>${tb(t.local)}</small></div>
@@ -296,9 +297,14 @@ const thead='<thead><tr><th>Mercado</th><th>Prob.</th><th>Justa</th><th>Mejor cu
 function dtab(){const a=AN[sel],el=$('dtab');if(!a||!el)return;
   if(tabD==='picks'){const v=picksOf(a,'valor').slice(0,8),s=picksOf(a,'seguro').slice(0,8),j=picksOf(a,'jug').slice(0,8);
     const blk=(t,arr,e)=>`<h3>${t}</h3>${arr.length?`<div class="scroll"><table>${thead}<tbody>${arr.map(x=>row(a,x.m)).join('')}</tbody></table></div>`:`<p class="mute">${e}</p>`}`;
-    el.innerHTML=blk('Con valor',v,a.con_cuotas?'Ninguna casa paga más de lo que debería en este partido.':'No hay cuotas de las casas para este partido. Escribe las de tu casa en la pestaña Mercados.')+blk('Más probables',s,'—')}
+    el.innerHTML=blk('Con valor',v,a.con_cuotas?'Ninguna casa paga más de lo que debería en este partido.':'No hay cuotas de las casas para este partido. Escribe las de tu casa en la pestaña Mercados.')+blk('Más probables',s,'—')+(j.length?blk('Goleadores',j,''):'')}
   else if(tabD==='mercados'){const gs=['Todos',...new Set(a.mercados.map(m=>m.grupo))];
     el.innerHTML=`<div class="chips">${gs.map(g=>`<button type="button" class="chip" data-g="${esc(g)}" aria-pressed="${g===grp}">${esc(g)}</button>`).join('')}</div><div class="scroll"><table>${thead}<tbody>${a.mercados.filter(m=>grp==='Todos'||m.grupo===grp).map(m=>row(a,m)).join('')}</tbody></table></div>`}
+  else if(tabD==='jugadores'&&a.jugadores[0]&&a.jugadores[0].p.gol2!==undefined){
+    const J=a.jugadores.filter(j=>side==='todos'||j.equipo===side);
+    el.innerHTML=`<div class="chips">${[['todos','Los dos equipos'],['local',a.local],['visitante',a.visitante]].map(([k,l])=>`<button type="button" class="chip" data-sd="${k}" aria-pressed="${k===side}">${esc(l)}</button>`).join('')}</div>
+    <p class="mute" style="font-size:13px;margin:4px 0 8px">Máximos goleadores de cada equipo en su liga y su probabilidad de marcar en este partido, ajustada a los goles que se esperan. No sabe si el jugador será titular: compruébalo antes de apostar.</p>
+    <div class="scroll"><table class="pt"><thead><tr><th>Jugador</th><th>PJ</th><th>Goles</th><th>Asist.</th><th>Goles por partido</th><th>Marca</th><th>2 o más</th><th></th></tr></thead><tbody>${J.map(j=>`<tr><td><b>${esc(j.nombre)}</b><span class="sub">${esc(j.equipo==='local'?a.local:a.visitante)}${j.penaltis?`, ${j.penaltis} de penalti`:''}</span></td><td>${j.pj}</td><td>${j.goles}</td><td>${j.asistencias}</td><td>${String(j.por90.goles).replace('.',',')}</td><td class="p">${pct(j.p.gol)}</td><td>${pct(j.p.gol2)}</td><td><button type="button" class="add" data-a="${esc('G-'+j.nombre)}" aria-label="Añadir ${esc(j.nombre)} marca a la combinada">+</button></td></tr>`).join('')||'<tr><td colspan="8" class="mute">Ningún goleador de estos equipos en la tabla de la liga.</td></tr>'}</tbody></table></div>`}
   else if(tabD==='jugadores'){const cols=[['gol','Marca'],['tiro_puerta_1','1+ a puerta'],['tiro_puerta_2','2+ a puerta'],['tiro_2','2+ tiros'],['falta_hecha_1','1+ falta'],['falta_hecha_2','2+ faltas'],['falta_recibida_2','2+ recibidas'],['amarilla','Amarilla']];
     const per={gol:'goles',tiro_puerta_1:'tiros_puerta',tiro_puerta_2:'tiros_puerta',tiro_2:'tiros',falta_hecha_1:'faltas_hechas',falta_hecha_2:'faltas_hechas',falta_recibida_2:'faltas_recibidas',amarilla:'amarillas'};
     const J=a.jugadores.filter(j=>side==='todos'||j.equipo===side).sort((x,y)=>y.p[sortK]-x.p[sortK]);
@@ -306,7 +312,7 @@ function dtab(){const a=AN[sel],el=$('dtab');if(!a||!el)return;
     <p class="mute" style="font-size:13px;margin:4px 0 8px">Probabilidad en este partido según los últimos ${a.jugadores[0]?a.jugadores[0].muestra:''} partidos; debajo, su media por 90 minutos. Pulsa una columna para ordenar.${a.jugadores.some(j=>j.titular)?' ★ titular confirmado.':' Las alineaciones salen una hora antes.'}</p>
     <div class="scroll"><table class="pt"><thead><tr><th>Jugador</th><th>Min.</th>${cols.map(([k,l])=>`<th class="s${k===sortK?' on':''}" data-sk="${k}">${l}${k===sortK?' ↓':''}</th>`).join('')}</tr></thead><tbody>${J.map(j=>`<tr><td><b>${j.titular?'★ ':''}${esc(j.nombre)}</b><span class="sub">${esc(j.posicion)}, ${esc(j.equipo==='local'?a.local:a.visitante)}, ${j.pj} PJ</span></td><td>${j.min_esperados}'</td>${cols.map(([k])=>`<td${k===sortK?' class="p"':''}>${pct(j.p[k])}<span class="sub">${String(j.por90[per[k]]).replace('.',',')}</span></td>`).join('')}</tr>`).join('')}</tbody></table></div>`}
   else if(tabD==='stats'){const st=a.estadisticas;if(!st||!st.corners){el.innerHTML='<p class="mute" style="margin-top:14px">Sin estadísticas recientes de estos equipos.</p>';return}
-    const L=[['corners','Córners'],['yellow','Tarjetas amarillas'],['fouls','Faltas'],['sot','Tiros a puerta']];
+    const L=[['corners','Córners'],['yellow','Tarjetas'],['fouls','Faltas'],['sot','Tiros a puerta'],['shots','Tiros']].filter(([k])=>st[k]);
     el.innerHTML=`<p class="mute" style="font-size:13px;margin-top:14px">Esperado en este partido, según los últimos ${st.muestra.local} partidos de ${esc(a.local)} y ${st.muestra.visitante} de ${esc(a.visitante)}.</p>
     <div class="stats">${st.xg?`<div><span class="mute">xG por partido</span><div class="x">${dec(st.xg.local)} / ${dec(st.xg.visitante)}</div><span class="sub">Concedido: ${dec(st.xg.local_contra)} / ${dec(st.xg.visitante_contra)}</span></div>`:''}${L.map(([k,l])=>`<div><span class="mute">${l}</span><div class="x">${dec(st[k].total)}</div><span class="sub">${esc(a.local)} ${dec(st[k].local)}, ${esc(a.visitante)} ${dec(st[k].visitante)}</span></div>`).join('')}</div>`}
   else{const mx=Math.max(...a.matriz.flat());let h='<div></div>'+[0,1,2,3,4,5].map(j=>`<div class="mute">${j}</div>`).join('');

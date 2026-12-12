@@ -27,7 +27,7 @@ QUÉ USA
 3. USARLA
    - Elige el día con las flechas. Pulsa un partido o "Analizar todos".
    - La app calcula la probabilidad de cada mercado (1X2, doble oportunidad, goles, ambos
-     marcan...) mezclando su modelo con el consenso de las casas sin margen.
+     marcan, córners, tarjetas, faltas, tiros, goleadores...) mezclando su modelo con el consenso de las casas sin margen.
    - "Mejor cuota" es la más alta entre las casas comparadas, con el nombre de la casa.
      "Valor" positivo (amarillo) = esa cuota paga más de lo que debería.
    - Abajo a la derecha: combinadas automáticas, también por cuota objetivo (por ejemplo 5).
@@ -38,9 +38,14 @@ QUÉ USA
    - Arriba ves los créditos que te quedan.
    - config.ini: "cuotas_goles = si" añade cuotas de más/menos goles (gasta el doble).
 
-5. QUÉ NO TIENE LA VERSIÓN GRATUITA
-   - Datos por jugador (tiros, faltas, tarjetas) ni córners: ninguna fuente oficial gratuita
-     los da. Para eso haría falta API-Football Pro (de pago).
+5. CÓRNERS, TARJETAS, FALTAS, TIROS Y GOLEADORES
+   - Córners, tarjetas, faltas, tiros y tiros a puerta salen de las estadísticas gratuitas de
+     football-data.co.uk (últimos 8 partidos de cada equipo en su liga). No necesita clave.
+     Cubre las ligas nacionales principales; en Champions o Europa League usa la liga de cada equipo.
+   - Goleadores: tabla de máximos goleadores de football-data.org y su probabilidad de marcar.
+   - Lo que no tiene ninguna fuente gratuita: tiros, faltas o tarjetas POR JUGADOR.
+   - Las casas no dan cuotas de córners ni tarjetas en la versión gratuita: escribe las de tu
+     casa en la pestaña Mercados para ver el valor.
 
 6. SI ALGO FALLA
    - Abre http://localhost:8765/api/diagnostico y manda una captura a Claude.
