@@ -25,6 +25,7 @@ PESO_MERCADO = float(C("peso_mercado", "0.5").replace(",", "."))
 REGION = C("region_casas", "eu") or "eu"
 CUOTAS_GOLES = C("cuotas_goles", "no").lower() in ("si", "sí", "yes", "1", "true")
 HORAS_CUOTAS = float(C("horas_cache_cuotas", "12").replace(",", "."))
+JUGADORES_ESPN = C("estadisticas_jugadores", "espn").lower() == "espn"
 PORT = int(C("puerto", "8765"))
 
 # código, nombre, código football-data (o None), clave The Odds API (o None)
@@ -373,6 +374,146 @@ def scorers(fdc):
         return []
     return (d or {}).get("scorers", [])
 
+# ---------------------------------------------------------------- jugadores (ESPN, API pública sin clave)
+ESPN_LG = {"CL": "uefa.champions", "EL": "uefa.europa", "ECL": "uefa.europa.conf", "PD": "esp.1", "SD": "esp.2", "CDR": "esp.copa_del_rey",
+           "PL": "eng.1", "ELC": "eng.2", "FAC": "eng.fa", "SA": "ita.1", "CI": "ita.coppa_italia", "BL1": "ger.1", "DFB": "ger.dfb_pokal",
+           "FL1": "fra.1", "PPL": "por.1", "DED": "ned.1", "BSA": "bra.1"}
+ESPN_API = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+_espn_last = [0.0]
+ESPN_LOCK = threading.Lock()
+
+def espn(path, ttl):
+    def load():
+        if DEMO: return demo_espn(path)
+        with ESPN_LOCK:
+            w = 0.25 - (time.time() - _espn_last[0])
+            if w > 0: time.sleep(w)
+            code, body, _ = _get_json(ESPN_API + path, {})
+            _espn_last[0] = time.time()
+        with LOCK: STATE["consultas"] += 1
+        return body if code == 200 else None
+    return cached("espn" + path, ttl, load)
+
+STAT_NAMES = {"totalShots": "shots", "SH": "shots", "shotsOnTarget": "sot", "ST": "sot", "foulsCommitted": "fc", "FC": "fc",
+              "foulsSuffered": "fd", "FA": "fd", "yellowCards": "y", "YC": "y", "redCards": "r", "RC": "r",
+              "totalGoals": "goles", "G": "goles", "goalAssists": "asist", "A": "asist"}
+
+def _stats(entry):
+    out = {}
+    for st in entry.get("stats") or []:
+        k = STAT_NAMES.get(st.get("name")) or STAT_NAMES.get(st.get("abbreviation"))
+        if not k: continue
+        v = st.get("value", st.get("displayValue"))
+        try: out[k] = float(v)
+        except Exception: pass
+    return out
+
+def espn_find(code, inicio, hn, an):
+    """Busca el partido en el calendario de ESPN y devuelve (liga, id de evento, id local, id visitante)."""
+    lg = ESPN_LG.get(code)
+    if not lg: return None
+    t0 = dt.datetime.fromisoformat(inicio.replace("Z", "+00:00"))
+    best, bsc = None, 0
+    for dd in (0, -1, 1):
+        day = (t0 + dt.timedelta(days=dd)).strftime("%Y%m%d")
+        sb = espn(f"/{lg}/scoreboard?dates={day}", 3 * 3600) or {}
+        for ev in sb.get("events", []):
+            comp = (ev.get("competitions") or [{}])[0]
+            cs = {c.get("homeAway"): c.get("team", {}) for c in comp.get("competitors", [])}
+            if "home" not in cs or "away" not in cs: continue
+            sh = max(same_team(cs["home"].get(k, "") or "", hn) for k in ("displayName", "shortDisplayName", "name"))
+            sa = max(same_team(cs["away"].get(k, "") or "", an) for k in ("displayName", "shortDisplayName", "name"))
+            sc = min(sh, sa)
+            if sc > bsc: best, bsc = (lg, ev["id"], cs["home"].get("id"), cs["away"].get("id")), sc
+        if bsc >= 0.95: break
+    return best if bsc >= 0.75 else None
+
+def espn_team_games(lg, team_id):
+    """Últimos partidos terminados del equipo (todas las competiciones si ESPN lo permite)."""
+    evs = []
+    for liga in ("all", lg):
+        d = espn(f"/{liga}/teams/{team_id}/schedule", 6 * 3600) or {}
+        for ev in d.get("events", []):
+            comp = (ev.get("competitions") or [{}])[0]
+            st = ((comp.get("status") or ev.get("status") or {}).get("type") or {})
+            if st.get("completed") or st.get("state") == "post":
+                lslug = ((ev.get("league") or {}).get("slug")) or liga if liga != "all" else ((ev.get("league") or {}).get("slug") or lg)
+                evs.append((ev.get("date", ""), ev["id"], lslug))
+        if evs: break
+    evs.sort()
+    seen, out = set(), []
+    for d, i, l in reversed(evs):
+        if i in seen: continue
+        seen.add(i); out.append((i, l))
+        if len(out) >= N_RECIENTES: break
+    return out
+
+def espn_players(lg, team_id, games):
+    agg, n = {}, 0
+    for eid, liga in games:
+        sm = espn(f"/{liga}/summary?event={eid}", 10 ** 9)
+        if not sm and liga != lg: sm = espn(f"/{lg}/summary?event={eid}", 10 ** 9)
+        if not sm: continue
+        ros = next((r for r in sm.get("rosters", []) if str((r.get("team") or {}).get("id")) == str(team_id)), None)
+        if not ros: continue
+        n += 1
+        for p in ros.get("roster", []):
+            st = _stats(p)
+            starter = bool(p.get("starter")); sin = bool(p.get("subbedIn")); sout = bool(p.get("subbedOut"))
+            if not starter and not sin: continue
+            mins = (68 if sout else 90) if starter else 22
+            ath = p.get("athlete") or {}
+            pid = ath.get("id") or ath.get("displayName")
+            a = agg.setdefault(pid, {"nombre": ath.get("displayName", ""), "pos": (p.get("position") or {}).get("abbreviation", ""),
+                                     "pj": 0, "titular": 0, "min": 0, "sot": 0, "shots": 0, "fc": 0, "fd": 0, "goles": 0, "y": 0})
+            a["pj"] += 1; a["titular"] += starter; a["min"] += mins
+            for k in ("sot", "shots", "fc", "fd", "goles", "y"): a[k] += st.get(k, 0)
+    return agg, n
+
+POS_ES = {"G": "Portero", "GK": "Portero", "D": "Defensa", "CB": "Defensa", "LB": "Defensa", "RB": "Defensa", "M": "Centrocampista",
+          "CM": "Centrocampista", "DM": "Centrocampista", "AM": "Centrocampista", "F": "Delantero", "FW": "Delantero", "ST": "Delantero",
+          "LW": "Delantero", "RW": "Delantero", "CF": "Delantero"}
+
+def players_from_espn(code, it, lh, la, rs_h, rs_a, notas):
+    if not JUGADORES_ESPN: return None
+    found = espn_find(code, it["inicio"], it["local"], it["visitante"])
+    if not found: return None
+    lg, eid, hid, aid = found
+    xi = set()
+    mins_to_ko = (dt.datetime.fromisoformat(it["inicio"].replace("Z", "+00:00")) - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
+    if -130 < mins_to_ko < 100:
+        sm = espn(f"/{lg}/summary?event={eid}", 600) or {}
+        xi = {(p.get("athlete") or {}).get("id") for r in sm.get("rosters", []) for p in r.get("roster", []) if p.get("starter")}
+        xi.discard(None)
+        if xi: notas.append("Alineaciones oficiales cargadas: los titulares están marcados con ★.")
+    jug = []
+    for side, team, lam_t, rs in (("local", hid, lh, rs_h), ("visitante", aid, la, rs_a)):
+        agg, n = espn_players(lg, team, espn_team_games(lg, team))
+        if not n: continue
+        avg_gf = rs["goals"]["favor"] if rs and rs.get("goals") else None
+        ctx = min(max(lam_t / max(avg_gf, 0.4), 0.6), 1.6) if avg_gf else 1.0
+        for pid, a in agg.items():
+            if a["min"] < 90 or a["pj"] < 2: continue
+            per = lambda v: v / a["min"] * 90
+            m_exp = min(a["min"] / n, 90)
+            if xi: m_exp = max(m_exp, 82) if pid in xi else min(m_exp, 22)
+            f90 = m_exp / 90
+            r_sot, r_sh, r_gl = per(a["sot"]) * ctx, per(a["shots"]) * ctx, per(a["goles"]) * ctx
+            r_fc, r_fd, r_y = per(a["fc"]), per(a["fd"]), per(a["y"])
+            jug.append({"equipo": side, "nombre": a["nombre"], "posicion": POS_ES.get(a["pos"], a["pos"]), "titular": pid in xi,
+                        "pj": a["pj"], "minutos": a["min"], "min_esperados": round(m_exp), "muestra": n,
+                        "por90": {"tiros_puerta": round(r_sot, 2), "tiros": round(r_sh, 2), "goles": round(r_gl, 2),
+                                  "faltas_hechas": round(r_fc, 2), "faltas_recibidas": round(r_fd, 2), "amarillas": round(r_y, 2)},
+                        "p": {"gol": round(p_at_least(r_gl * f90, 1), 4),
+                              "tiro_puerta_1": round(p_at_least(r_sot * f90, 1), 4), "tiro_puerta_2": round(p_at_least(r_sot * f90, 2), 4),
+                              "tiro_1": round(p_at_least(r_sh * f90, 1), 4), "tiro_2": round(p_at_least(r_sh * f90, 2), 4),
+                              "falta_hecha_1": round(p_at_least(r_fc * f90, 1), 4), "falta_hecha_2": round(p_at_least(r_fc * f90, 2), 4),
+                              "falta_recibida_1": round(p_at_least(r_fd * f90, 1), 4), "falta_recibida_2": round(p_at_least(r_fd * f90, 2), 4),
+                              "amarilla": round(p_at_least(r_y * f90, 1), 4)}})
+    if not jug: return None
+    jug.sort(key=lambda j: -j["min_esperados"] * (j["por90"]["tiros"] + j["por90"]["faltas_hechas"] + 0.1))
+    return jug
+
 # ---------------------------------------------------------------- análisis
 def market(id_, grupo, nombre, p, cuota=None, ok=True, casa=None):
     p = max(min(p, 0.999), 0.001)
@@ -561,7 +702,11 @@ def analyze(fid):
     else:
         notas.append("Sin estadísticas de córners, tarjetas y tiros para algún equipo (football-data.co.uk cubre las ligas nacionales principales).")
 
-    # goleadores
+    # jugadores: ESPN (tiros, faltas, tarjetas) y, si no, la tabla de goleadores
+    try:
+        jug_espn = players_from_espn(code, it, lh, la, rs_h, rs_a, notas)
+    except Exception:
+        jug_espn = None
     jug = []
     for side, team_fd, rs, lam_t, nm in (("local", (m or {}).get("homeTeam"), rs_h, lh, hn), ("visitante", (m or {}).get("awayTeam"), rs_a, la, an)):
         fdc_t = fdc if fdc and code in DIV else (DIV_FD.get(rs["div"]) if rs else None)
@@ -581,7 +726,18 @@ def analyze(fid):
                         "por90": {"goles": round(gl / pj, 2)},
                         "p": {"gol": round(p_at_least(r, 1), 4), "gol2": round(p_at_least(r, 2), 4)}})
     jug.sort(key=lambda j: -j["p"]["gol"])
-    for j in jug:
+    if jug_espn:
+        jug = jug_espn
+        for j in jug:
+            nm, ok = j["nombre"], j["min_esperados"] >= 60 and j["pj"] >= 3
+            mk.append(market(f"G-{nm}", "Goleador", f"{nm} marca", j["p"]["gol"], None, ok))
+            mk.append(market(f"SOT-{nm}", "Jugador", f"{nm}: 1+ tiro a puerta", j["p"]["tiro_puerta_1"], None, ok))
+            mk.append(market(f"SOT2-{nm}", "Jugador", f"{nm}: 2+ tiros a puerta", j["p"]["tiro_puerta_2"], None, False))
+            mk.append(market(f"SH2-{nm}", "Jugador", f"{nm}: 2+ tiros", j["p"]["tiro_2"], None, ok))
+            mk.append(market(f"FC-{nm}", "Jugador", f"{nm}: 2+ faltas cometidas", j["p"]["falta_hecha_2"], None, ok))
+            mk.append(market(f"FD-{nm}", "Jugador", f"{nm}: 2+ faltas recibidas", j["p"]["falta_recibida_2"], None, ok))
+            mk.append(market(f"Y-{nm}", "Jugador", f"{nm}: ve tarjeta", j["p"]["amarilla"], None, ok))
+    for j in ([] if jug_espn else jug):
         mk.append(market(f"G-{j['nombre']}", "Goleador", f"{j['nombre']} marca", j["p"]["gol"], None, j["pj"] >= 4))
         mk.append(market(f"G2-{j['nombre']}", "Goleador", f"{j['nombre']} marca 2 o más", j["p"]["gol2"], None, False))
 
@@ -663,6 +819,48 @@ def demo_scorers(code):
         pj = rnd.randint(10, 15)
         out.append({"player": {"name": name, "position": "Offence"}, "team": {"id": _h(team) % 10 ** 6, "name": team}, "playedMatches": pj, "goals": rnd.randint(3, 13), "assists": rnd.randint(0, 6), "penalties": rnd.randint(0, 3)})
     return {"scorers": out}
+
+DEMO_NAMES = ["Álvaro Ruiz", "Marco Rossi", "Lucas Silva", "Jonas Müller", "Iker Mora", "Théo Martin", "Nico Vega", "Dani Costa",
+              "Sergi Roca", "Luka Novak", "Mateo Pérez", "Bruno Lima", "Ansu Gil", "Rafa Sanz", "Pedro Duro", "Hugo Berg"]
+DEMO_POS = ["G", "D", "D", "D", "D", "M", "M", "M", "F", "F", "F", "D", "M", "M", "F", "F"]
+def demo_espn(path):
+    parts = path.strip("/").split("/")
+    lg = parts[0]
+    code = next((k for k, v in ESPN_LG.items() if v == lg), None)
+    rnd = random.Random(path)
+    if "scoreboard" in path:
+        evs = []
+        for k in range(0, 6, 2):
+            names = DEMO_T.get(code, [])
+            if not names: break
+            h, a = names[k], names[k + 1]
+            evs.append({"id": f"{code}{k}", "competitions": [{"competitors": [
+                {"homeAway": "home", "team": {"id": str(_h(h) % 10 ** 6), "displayName": ODDS_NAME(h), "shortDisplayName": ODDS_NAME(h)}},
+                {"homeAway": "away", "team": {"id": str(_h(a) % 10 ** 6), "displayName": ODDS_NAME(a), "shortDisplayName": ODDS_NAME(a)}}]}]})
+        return {"events": evs}
+    if "schedule" in path:
+        tid = parts[2]
+        return {"events": [{"id": f"{tid}-{i}", "date": f"2026-11-{10 + i:02d}T20:00Z", "league": {"slug": "esp.1"},
+                            "competitions": [{"status": {"type": {"completed": True, "state": "post"}}}]} for i in range(8)]}
+    if "summary" in path:
+        eid = path.split("event=")[1]
+        if "-" not in eid: return {"rosters": []}
+        tid = eid.split("-")[0]
+        roster = []
+        for i in range(16):
+            pos = DEMO_POS[i]; starter = i < 11
+            sub_in = (not starter) and rnd.random() < 0.6
+            if not starter and not sub_in: continue
+            att = {"F": 1.0, "M": 0.45, "D": 0.15, "G": 0}[pos]; f = 0.9 if starter else 0.25
+            po = lambda l: sum(1 for _ in range(12) if rnd.random() < l / 12)
+            stats = [{"name": "totalShots", "value": po(2.6 * att * f)}, {"name": "shotsOnTarget", "value": po(1.1 * att * f)},
+                     {"name": "foulsCommitted", "value": po((1.4 if pos in "DM" else 0.9 if pos == "F" else 0.05) * f)},
+                     {"name": "foulsSuffered", "value": po((1.6 if pos == "F" else 1.1 if pos == "M" else 0.5) * f)},
+                     {"name": "yellowCards", "value": 1 if rnd.random() < 0.12 * f else 0}, {"name": "totalGoals", "value": po(0.4 * att * f)}]
+            roster.append({"starter": starter, "subbedIn": sub_in, "subbedOut": starter and rnd.random() < 0.3,
+                           "athlete": {"id": f"{tid}p{i}", "displayName": DEMO_NAMES[(i + int(tid) % 7) % 16]}, "position": {"abbreviation": pos}, "stats": stats})
+        return {"rosters": [{"team": {"id": tid}, "roster": roster}]}
+    return None
 
 def demo_odds(sport):
     code = next((l[0] for l in LEAGUES if l[3] == sport), None)
